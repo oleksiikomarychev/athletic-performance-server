@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
-from concurrent import futures
 from pathlib import Path
 from typing import Any
 
@@ -162,22 +162,35 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
 
     async def Watch(self, request: Any, context: grpc.aio.ServicerContext) -> Any:
         """Watch service health stream."""
-        while True:
-            yield health_pb2.HealthCheckResponse(status=health_pb2.HealthCheckResponse.SERVING)
-            await asyncio.sleep(1)
+        try:
+            while not context.cancelled():
+                yield health_pb2.HealthCheckResponse(status=health_pb2.HealthCheckResponse.SERVING)
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
 
 
-async def serve(port: int = 50052) -> None:
-    """Start gRPC server."""
-    server = grpc.aio.server(futures.ThreadPoolExecutor(max_workers=10))
+async def start_grpc_server(port: int | None = None) -> grpc.aio.Server:
+    """Create and start the async gRPC server on the current event loop."""
+    resolved_port = port or int(os.getenv("GRPC_PORT", "50052"))
+    server = grpc.aio.server()
     exercises_pb2_grpc.add_ExercisesServiceServicer_to_server(ExercisesServicer(), server)
     health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
 
-    server.add_insecure_port(f"[::]:{port}")
-    logger.info("Exercises gRPC server started on port %s", port)
-
+    server.add_insecure_port(f"[::]:{resolved_port}")
     await server.start()
-    await server.wait_for_termination()
+    logger.info("Exercises gRPC server started on port %s", resolved_port)
+    return server
+
+
+async def serve(port: int = 50052) -> None:
+    """Start gRPC server and block until termination."""
+    server = await start_grpc_server(port)
+    try:
+        await server.wait_for_termination()
+    except asyncio.CancelledError:
+        logger.info("Exercises gRPC server stopping...")
+        await server.stop(grace=5.0)
 
 
 if __name__ == "__main__":

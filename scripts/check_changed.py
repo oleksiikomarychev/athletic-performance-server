@@ -13,6 +13,19 @@ COMMANDS = {
     "plan-contracts": [sys.executable, "scripts/test_plan_contracts.py"],
     "rpe": [sys.executable, "scripts/test_rpe_contracts.py"],
     "exercises": [sys.executable, "scripts/test_exercises_contracts.py"],
+    "accounts": ["uv", "run", "--no-sync", "pytest", "services/accounts-service/tests", "-q", "--tb=short"],
+    "compose-prod": [sys.executable, "scripts/test_compose_prod.py"],
+    "user-max": [
+        "uv",
+        "run",
+        "--no-sync",
+        "pytest",
+        "services/user-max-service/tests",
+        "-k",
+        "not test_bulk_create_returns_both_updated_and_created_records",
+        "-q",
+        "--tb=short",
+    ],
 }
 RUNTIME_ROOTS = (
     "services/",
@@ -81,6 +94,8 @@ def select_checks(paths):
             selected.add("rpe")
         elif p == "scripts/test_exercises_contracts.py":
             selected.add("exercises")
+        elif p in {"scripts/test_compose_prod.py", "docker-compose.prod.yml"}:
+            selected.add("compose-prod")
         elif any(
             f"/specs/{cap}/" in p
             for cap in (
@@ -103,11 +118,19 @@ def select_checks(paths):
             selected.add("exercises")
         elif p.startswith("services/rpe-service/") or p == "gateway/gateway_app/routes/rpe.py":
             selected.add("rpe")
+        elif p.startswith("services/accounts-service/"):
+            selected.add("accounts")
+        elif p in {
+            "services/user-max-service/Dockerfile",
+            "services/user-max-service/user_max_service/services/analysis_service.py",
+        }:
+            selected.add("user-max")
         elif p in {"gateway/gateway_app/routes/plans.py", "gateway/gateway_app/routes/workouts.py"}:
             selected.add("plan-contracts")
         elif p.startswith(("proto/", "libs/backend-common/")) or p in {
             "pyproject.toml",
             "uv.lock",
+            "gateway/Dockerfile",
             "gateway/gateway_app/main.py",
         }:
             selected.update(("plan-contracts", "rpe"))

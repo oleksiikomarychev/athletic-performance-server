@@ -4,7 +4,6 @@ import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
-from concurrent import futures
 from pathlib import Path
 from typing import Any
 
@@ -144,16 +143,22 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
             pass
 
 
-async def serve(port: int = settings.GRPC_PORT) -> None:
-    """Start gRPC server."""
-    server = grpc.aio.server(futures.ThreadPoolExecutor(max_workers=10))
+async def start_grpc_server(port: int | None = None) -> grpc.aio.Server:
+    """Create and start the async gRPC server on the current event loop."""
+    resolved_port = port or settings.GRPC_PORT
+    server = grpc.aio.server()
     rpe_pb2_grpc.add_RPEServiceServicer_to_server(RPEServicer(), server)
     health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
 
-    server.add_insecure_port(f"[::]:{port}")
-    logger.info("RPE gRPC server started on port %d", port)
-
+    server.add_insecure_port(f"[::]:{resolved_port}")
     await server.start()
+    logger.info("RPE gRPC server started on port %d", resolved_port)
+    return server
+
+
+async def serve(port: int = settings.GRPC_PORT) -> None:
+    """Start gRPC server and block until termination."""
+    server = await start_grpc_server(port)
     try:
         await server.wait_for_termination()
     except asyncio.CancelledError:

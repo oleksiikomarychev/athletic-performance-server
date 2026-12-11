@@ -14,20 +14,11 @@ COPY services/rpe-service/pyproject.toml /app/pyproject.toml
 
 RUN uv sync --all-packages
 
-# Install supervisord
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    supervisor \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy supervisord configuration
-COPY services/rpe-service/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
-
-# Create log directories for supervisord
-RUN mkdir -p /var/log/supervisor
-
 ENV PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
+    ENABLE_GRPC_SERVER=true \
     RPE_TABLE_PATH=/app/rpe_table.json
 
 EXPOSE 8001 50051
 
-CMD ["supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
+CMD ["uvicorn", "rpe_service.main:app", "--host", "0.0.0.0", "--port", "8001", "--log-level", "info"]

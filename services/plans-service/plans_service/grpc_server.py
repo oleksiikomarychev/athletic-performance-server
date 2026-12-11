@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
-from concurrent import futures
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
@@ -37,10 +37,10 @@ except ImportError:
     import plans_pb2 as plans_pb2  # type: ignore[no-redef]
     import plans_pb2_grpc as plans_pb2_grpc  # type: ignore[no-redef]
 
-from .config import settings
-from .database import get_db
-from .models.calendar import CalendarPlan, Mesocycle, Microcycle
-from .services.calendar_plan_service import CalendarPlanService
+from .config import settings  # noqa: E402
+from .database import get_db  # noqa: E402
+from .models.calendar import CalendarPlan, Mesocycle, Microcycle  # noqa: E402
+from .services.calendar_plan_service import CalendarPlanService  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -118,16 +118,17 @@ class PlansServicer(plans_pb2_grpc.PlansServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
-                plan = await CalendarPlanService.get_plan(db, request.calendar_plan_id, user_id)
+            async with aclosing(get_db()) as db_gen:
+                async for db in db_gen:
+                    plan = await CalendarPlanService.get_plan(db, request.calendar_plan_id, user_id)
 
-                if not plan:
-                    context.set_code(grpc.StatusCode.NOT_FOUND)
-                    context.set_details(f"Calendar plan {request.calendar_plan_id} not found")
-                    return plans_pb2.GetCalendarPlanResponse()
+                    if not plan:
+                        context.set_code(grpc.StatusCode.NOT_FOUND)
+                        context.set_details(f"Calendar plan {request.calendar_plan_id} not found")
+                        return plans_pb2.GetCalendarPlanResponse()
 
-                proto_plan = _proto_calendar_plan(plan)
-                return plans_pb2.GetCalendarPlanResponse(calendar_plan=proto_plan)
+                    proto_plan = _proto_calendar_plan(plan)
+                    return plans_pb2.GetCalendarPlanResponse(calendar_plan=proto_plan)
             return plans_pb2.GetCalendarPlanResponse()
         except Exception as e:
             logger.error(f"Failed to get calendar plan {request.calendar_plan_id}: {str(e)}")
@@ -146,19 +147,20 @@ class PlansServicer(plans_pb2_grpc.PlansServiceServicer):
             if not microcycle_ids:
                 return plans_pb2.ValidateMicrocyclesResponse(valid_ids=[])
 
-            async for db in get_db():
-                stmt = (
-                    select(Microcycle.id)
-                    .join(Microcycle.mesocycle)
-                    .join(Mesocycle.calendar_plan)
-                    .where(Microcycle.id.in_(microcycle_ids))
-                )
-                if user_id:
-                    stmt = stmt.where(CalendarPlan.user_id == user_id)
+            async with aclosing(get_db()) as db_gen:
+                async for db in db_gen:
+                    stmt = (
+                        select(Microcycle.id)
+                        .join(Microcycle.mesocycle)
+                        .join(Mesocycle.calendar_plan)
+                        .where(Microcycle.id.in_(microcycle_ids))
+                    )
+                    if user_id:
+                        stmt = stmt.where(CalendarPlan.user_id == user_id)
 
-                result = await db.execute(stmt)
-                valid_ids = [row[0] for row in result.all()]
-                return plans_pb2.ValidateMicrocyclesResponse(valid_ids=valid_ids)
+                    result = await db.execute(stmt)
+                    valid_ids = [row[0] for row in result.all()]
+                    return plans_pb2.ValidateMicrocyclesResponse(valid_ids=valid_ids)
             return plans_pb2.ValidateMicrocyclesResponse(valid_ids=[])
         except Exception as e:
             logger.error(f"Failed to validate microcycles: {str(e)}")
@@ -190,23 +192,35 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
 
     async def Watch(self, request: Any, context: Any) -> AsyncIterator[health_pb2.HealthCheckResponse]:
         """Watch service health (streaming)."""
-        while True:
-            yield health_pb2.HealthCheckResponse(status=health_pb2.HealthCheckResponse.SERVING)
-            await asyncio.sleep(1)
+        try:
+            while not context.cancelled():
+                yield health_pb2.HealthCheckResponse(status=health_pb2.HealthCheckResponse.SERVING)
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
 
 
-async def serve(port: int | None = None) -> None:
-    """Start gRPC server."""
-    port = port or settings.GRPC_PORT
-    server = grpc.aio.server(futures.ThreadPoolExecutor(max_workers=10))
+async def start_grpc_server(port: int | None = None) -> grpc.aio.Server:
+    """Create and start the async gRPC server on the current event loop."""
+    resolved_port = port or settings.GRPC_PORT
+    server = grpc.aio.server()
     plans_pb2_grpc.add_PlansServiceServicer_to_server(PlansServicer(), server)
     health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
 
-    server.add_insecure_port(f"[::]:{port}")
-    logger.info(f"Plans gRPC server started on port {port}")
-
+    server.add_insecure_port(f"[::]:{resolved_port}")
     await server.start()
-    await server.wait_for_termination()
+    logger.info("Plans gRPC server started on port %d", resolved_port)
+    return server
+
+
+async def serve(port: int | None = None) -> None:
+    """Start gRPC server and block until termination."""
+    server = await start_grpc_server(port)
+    try:
+        await server.wait_for_termination()
+    except asyncio.CancelledError:
+        logger.info("Plans gRPC server stopping...")
+        await server.stop(grace=5.0)
 
 
 if __name__ == "__main__":

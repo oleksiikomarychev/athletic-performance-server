@@ -5,7 +5,7 @@ import logging
 import re
 import sys
 from collections.abc import AsyncIterator
-from concurrent import futures
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,14 @@ from .services.workout_service import WorkoutService  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _db_session() -> AsyncIterator[Any]:
+    async with aclosing(get_db()) as db_gen:
+        async for db in db_gen:
+            yield db
+            return
 
 
 def _proto_exercise_instance(workout_exercise: WorkoutExercise | None) -> exercises_pb2.ExerciseInstance | None:
@@ -155,7 +163,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 plans_rpc = PlansServiceRPC(base_url=settings.PLANS_SERVICE_URL)
                 exercises_rpc = get_exercise_by_id
                 service = WorkoutService(db, plans_rpc, exercises_rpc, user_id)
@@ -188,7 +196,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -214,7 +222,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -254,7 +262,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
             skip = request.pagination.skip if request.pagination else 0
             limit = request.pagination.limit if request.pagination else 50
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -285,7 +293,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -313,7 +321,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -344,7 +352,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -375,7 +383,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     update(WorkoutExercise)
                     .where(
@@ -400,7 +408,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(Workout)
                     .options(selectinload(Workout.exercises).selectinload(WorkoutExercise.sets))
@@ -426,7 +434,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(WorkoutSession)
                     .options(
@@ -460,7 +468,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(WorkoutSession)
                     .where(
@@ -484,7 +492,7 @@ class WorkoutServicer(workouts_pb2_grpc.WorkoutServiceServicer):
         try:
             user_id = request.user_context.user_id if request.user_context else None
 
-            async for db in get_db():
+            async with _db_session() as db:
                 result = await db.execute(
                     select(WorkoutSession)
                     .options(
@@ -520,18 +528,27 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
             await asyncio.sleep(1)
 
 
-async def serve(port: int | None = None) -> None:
-    """Start gRPC server."""
-    port = port or settings.GRPC_PORT
-    server = grpc.aio.server(futures.ThreadPoolExecutor(max_workers=10))
+async def start_grpc_server(port: int | None = None) -> grpc.aio.Server:
+    """Create and start the async gRPC server on the current event loop."""
+    resolved_port = port or settings.GRPC_PORT
+    server = grpc.aio.server()
     workouts_pb2_grpc.add_WorkoutServiceServicer_to_server(WorkoutServicer(), server)
     health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
 
-    server.add_insecure_port(f"0.0.0.0:{port}")
-    logger.info("Workouts gRPC server started on port %s", port)
-
+    server.add_insecure_port(f"0.0.0.0:{resolved_port}")
     await server.start()
-    await server.wait_for_termination()
+    logger.info("Workouts gRPC server started on port %s", resolved_port)
+    return server
+
+
+async def serve(port: int | None = None) -> None:
+    """Start gRPC server and block until termination."""
+    server = await start_grpc_server(port)
+    try:
+        await server.wait_for_termination()
+    except asyncio.CancelledError:
+        logger.info("Workouts gRPC server stopping...")
+        await server.stop(grace=5.0)
 
 
 if __name__ == "__main__":

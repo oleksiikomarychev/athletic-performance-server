@@ -40,6 +40,7 @@ FROM python:3.12-slim AS runtime
 # Runtime environment
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
     PYTHONPATH="/app/proto_gen:/app" \
     PATH="/app/.venv/bin:$PATH"
 

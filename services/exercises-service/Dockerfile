@@ -42,12 +42,9 @@ FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_NO_DEV=1 \
+    MALLOC_ARENA_MAX=2 \
+    ENABLE_GRPC_SERVER=true \
     PATH="/app/.venv/bin:$PATH"
-
-# Install supervisord
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    supervisor \
-    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -60,12 +57,6 @@ COPY --from=builder /app /app
 # Create data directory
 RUN mkdir -p /app/data/exercise_media
 
-# Copy supervisord configuration
-COPY services/exercises-service/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
-
-# Create log directories for supervisord
-RUN mkdir -p /var/log/supervisor
-
 EXPOSE 8002 50052
 
-CMD ["supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
+CMD ["uvicorn", "exercises_service.main:app", "--host", "0.0.0.0", "--port", "8002"]

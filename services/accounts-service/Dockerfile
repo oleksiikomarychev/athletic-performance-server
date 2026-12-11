@@ -5,6 +5,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    ENABLE_GRPC_SERVER=true \
     PORT=8007
 
 ENV UV_NO_DEV=1 \
@@ -18,22 +20,11 @@ COPY . /app
 
 RUN uv sync --all-packages
 
-# Install supervisord
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    supervisor \
-    && rm -rf /var/lib/apt/lists/*
-
 # Alembic config and migrations
 COPY services/accounts-service/alembic.ini /app/alembic.ini
 COPY services/accounts-service/alembic /app/alembic
 RUN mkdir -p /app/alembic/versions
 
-# Copy supervisord configuration
-COPY services/accounts-service/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
-
-# Create log directories for supervisord
-RUN mkdir -p /var/log/supervisor
-
 EXPOSE 8007 50055
 
-CMD ["supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
+CMD ["uvicorn", "accounts_service.main:app", "--host", "0.0.0.0", "--port", "8007"]
