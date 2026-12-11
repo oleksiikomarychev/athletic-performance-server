@@ -8,6 +8,9 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
+      - ENABLE_GRPC_SERVER=true
+    mem_limit: 128m
     restart: always
     networks:
       - workout-net
@@ -17,6 +20,8 @@ services:
     environment:
       - DATABASE_URL=${PLANS_DATABASE_URL:?}
       - PLANS_DATABASE_URL=${PLANS_DATABASE_URL:?}
+      - DB_POOL_SIZE=3
+      - DB_MAX_OVERFLOW=5
       - ENABLE_EXERCISES_ROUTER=true
       - WORKOUTS_SERVICE_URL=http://workouts-service:8004
       - INTERNAL_GATEWAY_SECRET=${INTERNAL_GATEWAY_SECRET:?}
@@ -25,6 +30,8 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
+      - ENABLE_GRPC_SERVER=true
       - PLANS_REDIS_HOST=redis
       - PLANS_REDIS_PORT=6379
       - PLANS_REDIS_DB=0
@@ -34,6 +41,7 @@ services:
       - CELERY_PLANS_QUEUE=plans.tasks
     volumes:
       - plans_data:/app/data
+    mem_limit: 192m
     restart: always
     depends_on:
       redis:
@@ -43,9 +51,11 @@ services:
 
   plans-celery-worker:
     image: docker.io/oleksiikomarychev/workoutapp-plans-service:latest
-    command: celery -A plans_service.celery_app worker -Q plans.tasks --loglevel=info
+    command: celery -A plans_service.celery_app worker -Q plans.tasks --pool=solo --concurrency=1 --without-gossip --without-mingle --without-heartbeat --loglevel=info
     environment:
       - PLANS_DATABASE_URL=${PLANS_DATABASE_URL:?}
+      - DB_POOL_SIZE=1
+      - DB_MAX_OVERFLOW=2
       - WORKOUTS_SERVICE_URL=http://workouts-service:8004
       - INTERNAL_GATEWAY_SECRET=${INTERNAL_GATEWAY_SECRET:?}
       - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?}@redis:6379/1
@@ -56,6 +66,8 @@ services:
       - PLANS_REDIS_DB=0
       - PLANS_REDIS_PASSWORD=${REDIS_PASSWORD:?}
       - APP_ENV=production
+      - MALLOC_ARENA_MAX=2
+    mem_limit: 192m
     depends_on:
       redis:
         condition: service_healthy
@@ -67,19 +79,21 @@ services:
 
   workouts-celery-worker:
     image: docker.io/oleksiikomarychev/workoutapp-workouts-service:latest
-    command: celery -A workouts_service.celery_app worker -Q workouts.tasks --pool=solo --concurrency=1 --loglevel=info
+    command: celery -A workouts_service.celery_app worker -Q workouts.tasks --pool=solo --concurrency=1 --without-gossip --without-mingle --without-heartbeat --loglevel=info
     environment:
       - WORKOUTS_DATABASE_URL=${WORKOUTS_DATABASE_URL:?}
       - PLANS_SERVICE_URL=http://plans-service:8005
       - INTERNAL_GATEWAY_SECRET=${INTERNAL_GATEWAY_SECRET:?}
-      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?}@redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?}@redis:6379/2
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?}@redis:6379/3
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?}@redis:6379/4
       - CELERY_WORKOUTS_QUEUE=workouts.tasks
       - WORKOUTS_REDIS_HOST=redis
       - WORKOUTS_REDIS_PORT=6379
       - WORKOUTS_REDIS_DB=0
       - WORKOUTS_REDIS_PASSWORD=${REDIS_PASSWORD:?}
       - APP_ENV=production
+      - MALLOC_ARENA_MAX=2
+    mem_limit: 192m
     depends_on:
       redis:
         condition: service_healthy
@@ -98,6 +112,8 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
+      - ENABLE_GRPC_SERVER=true
       - EXERCISES_REDIS_HOST=redis
       - EXERCISES_REDIS_PORT=6379
       - EXERCISES_REDIS_DB=0
@@ -105,6 +121,7 @@ services:
       - EXERCISES_MEDIA_DIR=/app/data/exercise_media
     volumes:
       - exercises_data:/app/data
+    mem_limit: 192m
     restart: always
     depends_on:
       redis:
@@ -132,8 +149,10 @@ services:
       APP_ENV: production
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0}
+      MALLOC_ARENA_MAX: "2"
     expose:
       - "8000"
+    mem_limit: 256m
     depends_on:
       exercises-service:
         condition: service_started
@@ -150,7 +169,7 @@ services:
     restart: always
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
-      interval: 30s
+      interval: 60s
       timeout: 5s
       retries: 3
       start_period: 30s
@@ -167,8 +186,10 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
     volumes:
       - user_max_data:/app/data
+    mem_limit: 160m
     restart: always
     networks:
       - workout-net
@@ -186,6 +207,8 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
+      - ENABLE_GRPC_SERVER=true
       - WORKOUTS_REDIS_HOST=redis
       - WORKOUTS_REDIS_PORT=6379
       - WORKOUTS_REDIS_DB=0
@@ -194,6 +217,7 @@ services:
       - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?}@redis:6379/4
     volumes:
       - workouts_data:/app/data
+    mem_limit: 192m
     depends_on:
       redis:
         condition: service_healthy
@@ -213,6 +237,9 @@ services:
       - APP_ENV=production
       - SENTRY_DSN=${SENTRY_DSN:-}
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
+      - MALLOC_ARENA_MAX=2
+      - ENABLE_GRPC_SERVER=true
+    mem_limit: 160m
     restart: always
     networks:
       - workout-net
@@ -221,13 +248,19 @@ services:
     image: redis:7-alpine
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?}
-    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    command:
+      [
+        "sh",
+        "-c",
+        "redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy volatile-lru --requirepass \"$$REDIS_PASSWORD\"",
+      ]
     volumes:
       - redis_data:/data
+    mem_limit: 160m
     restart: always
     healthcheck:
       test: ["CMD", "sh", "-c", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping"]
-      interval: 5s
+      interval: 15s
       timeout: 5s
       retries: 5
     networks:

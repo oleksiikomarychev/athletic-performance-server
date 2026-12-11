@@ -29,6 +29,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     UV_NO_DEV=1 \
+    MALLOC_ARENA_MAX=2 \
+    ENABLE_GRPC_SERVER=true \
     PATH="/app/.venv/bin:$PATH" \
     HOST=0.0.0.0 \
     PORT=8005
@@ -44,12 +46,6 @@ COPY --from=builder /app /app
 # Create data directory
 RUN mkdir -p /app/data
 
-# Copy supervisord configuration
-COPY services/plans-service/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
-
-# Create log directories for supervisord
-RUN mkdir -p /var/log/supervisor
-
 EXPOSE 8005 50053
 
-CMD ["supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
+CMD ["uvicorn", "plans_service.main:app", "--host", "0.0.0.0", "--port", "8005", "--loop", "uvloop", "--http", "httptools"]

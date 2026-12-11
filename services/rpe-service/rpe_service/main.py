@@ -41,6 +41,10 @@ except ImportError:
 logger = logging.getLogger("rpe_service")
 
 
+def _embedded_grpc_enabled() -> bool:
+    return (os.getenv("ENABLE_GRPC_SERVER", "false") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Lifespan events for startup preloading and graceful shutdown."""
@@ -51,14 +55,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as e:
         logger.warning("Could not preload RPE table on startup: %s", e)
 
-    yield
+    grpc_server = None
+    if _embedded_grpc_enabled():
+        from .grpc_server import start_grpc_server
+
+        grpc_server = await start_grpc_server()
 
     try:
-        await close_http_client()
-    except Exception as e:
-        logger.warning("Error closing HTTP client on shutdown: %s", e)
+        yield
+    finally:
+        if grpc_server is not None:
+            try:
+                await grpc_server.stop(grace=5.0)
+            except Exception as e:
+                logger.warning("Error stopping RPE gRPC server on shutdown: %s", e)
 
-    logger.info("RPE service shut down cleanly")
+        try:
+            await close_http_client()
+        except Exception as e:
+            logger.warning("Error closing HTTP client on shutdown: %s", e)
+
+        logger.info("RPE service shut down cleanly")
 
 
 app = FastAPI(

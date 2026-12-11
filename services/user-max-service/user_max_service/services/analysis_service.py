@@ -3,18 +3,16 @@ import logging
 import math
 import os
 import time
+from collections import OrderedDict
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-
-try:
-    from google import genai
-except ImportError:
-    genai = None  # type: ignore[assignment]
 
 from ..config import settings
 from ..models import UserMax
 from .exercise_service import get_all_exercises_meta
 from .true_1rm_service import calculate_true_1rm
+
+genai: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +21,30 @@ def _utc_today() -> date:
     return datetime.now(UTC).date()
 
 
-
-_CACHE: dict[tuple[int, int, float], tuple[float, dict]] = {}
+_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
 _CACHE_TTL_SECONDS = 300
+_CACHE_MAX_SIZE = 256
+
+
+def _cache_get(cache_key: tuple[Any, ...], now: float) -> dict[str, Any] | None:
+    hit = _CACHE.get(cache_key)
+    if not hit:
+        return None
+    if now - hit[0] >= _CACHE_TTL_SECONDS:
+        _CACHE.pop(cache_key, None)
+        return None
+    _CACHE.move_to_end(cache_key)
+    return hit[1]
+
+
+def _cache_set(cache_key: tuple[Any, ...], result: dict[str, Any], now: float) -> None:
+    expired = [k for k, (ts, _) in _CACHE.items() if now - ts >= _CACHE_TTL_SECONDS]
+    for k in expired:
+        _CACHE.pop(k, None)
+    _CACHE[cache_key] = (now, result)
+    _CACHE.move_to_end(cache_key)
+    while len(_CACHE) > _CACHE_MAX_SIZE:
+        _CACHE.popitem(last=False)
 
 
 EXERCISE_MOVEMENT_SCALE = {
@@ -82,12 +101,21 @@ class AlgorithmicLLMHelper:
     def __init__(self) -> None:
         api_key = settings.GOOGLE_API_KEY or settings.GEMINI_API_KEY
         self.client: Any = None
-        if api_key and genai is not None:
-            try:
-                self.client = genai.Client(api_key=api_key)
-            except Exception as e:
-                logger.warning("Failed to init genai client: %s", e)
-                self.client = None
+        if api_key:
+            genai_mod = genai
+            if genai_mod is None:
+                try:
+                    from google import genai as imported_genai
+
+                    genai_mod = imported_genai
+                except ImportError:
+                    genai_mod = None
+            if genai_mod is not None:
+                try:
+                    self.client = genai_mod.Client(api_key=api_key)
+                except Exception as e:
+                    logger.warning("Failed to init genai client: %s", e)
+                    self.client = None
 
     def classify_muscle_priority(self, muscle_data: dict[str, Any]) -> dict[str, str]:
         z = float(muscle_data.get("z") or 0.0)
@@ -597,10 +625,10 @@ def compute_weak_muscles(
         float(z_clip),
     )
     if use_cache:
-        hit = _CACHE.get(cache_key)
-        if hit and (_now_ts() - hit[0] < _CACHE_TTL_SECONDS):
+        cached = _cache_get(cache_key, _now_ts())
+        if cached is not None:
             logger.info("compute_weak_muscles: cache hit | key=%s", cache_key)
-            return hit[1]
+            return cached
 
     if not user_maxes:
         result = {
@@ -610,7 +638,7 @@ def compute_weak_muscles(
             "trend": {},
         }
         if use_cache:
-            _CACHE[cache_key] = (_now_ts(), result)
+            _cache_set(cache_key, result, _now_ts())
         logger.warning("compute_weak_muscles: no user_max records found")
         return result
 
@@ -634,7 +662,7 @@ def compute_weak_muscles(
             "trend": {},
         }
         if use_cache:
-            _CACHE[cache_key] = (_now_ts(), result)
+            _cache_set(cache_key, result, _now_ts())
         logger.warning("compute_weak_muscles: filtered dataset empty after min_records filter")
         return result
 
@@ -779,7 +807,7 @@ def compute_weak_muscles(
     }
 
     if use_cache:
-        _CACHE[cache_key] = (_now_ts(), result)
+        _cache_set(cache_key, result, _now_ts())
     logger.info(
         "compute_weak_muscles: prepared result | weak_muscles=%d anomalies=%d",
         len(result["weak_muscles"]),

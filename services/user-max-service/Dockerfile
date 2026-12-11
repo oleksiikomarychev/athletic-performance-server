@@ -20,6 +20,7 @@ COPY services/user-max-service/alembic /app/alembic
 COPY services/user-max-service/alembic.ini /app/alembic.ini
 
 ENV PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
     PORT=8003
 
 EXPOSE 8003

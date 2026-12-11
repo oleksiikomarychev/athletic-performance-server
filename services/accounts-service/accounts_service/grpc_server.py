@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
-from concurrent import futures
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
@@ -86,10 +86,12 @@ class AccountsServicer(accounts_pb2_grpc.AccountsServiceServicer):
             return accounts_pb2.GetProfileResponse()
 
         try:
-            async for db in get_db():
-                data = await ensure_profile_and_settings(db, user_id)
-                proto_profile = _proto_profile(data)
-                return accounts_pb2.GetProfileResponse(profile=proto_profile)
+            async with aclosing(get_db()) as db_gen:
+                async for db in db_gen:
+                    data = await ensure_profile_and_settings(db, user_id)
+                    proto_profile = _proto_profile(data)
+                    return accounts_pb2.GetProfileResponse(profile=proto_profile)
+            return accounts_pb2.GetProfileResponse()
         except Exception as e:
             logger.error("Failed to get profile for user %s: %s", user_id, str(e))
             context.set_code(grpc.StatusCode.INTERNAL)
@@ -109,24 +111,26 @@ class AccountsServicer(accounts_pb2_grpc.AccountsServiceServicer):
             return accounts_pb2.UpdateProfileResponse()
 
         try:
-            async for db in get_db():
-                data = await ensure_profile_and_settings(db, user_id)
-                profile = data.profile
-                modified = False
+            async with aclosing(get_db()) as db_gen:
+                async for db in db_gen:
+                    data = await ensure_profile_and_settings(db, user_id)
+                    profile = data.profile
+                    modified = False
 
-                if request.profile and request.profile.name:
-                    profile.display_name = request.profile.name
-                    modified = True
-                if request.profile and request.profile.photo_url:
-                    profile.photo_url = request.profile.photo_url
-                    modified = True
+                    if request.profile and request.profile.name:
+                        profile.display_name = request.profile.name
+                        modified = True
+                    if request.profile and request.profile.photo_url:
+                        profile.photo_url = request.profile.photo_url
+                        modified = True
 
-                if modified:
-                    await db.commit()
-                    await db.refresh(profile)
+                    if modified:
+                        await db.commit()
+                        await db.refresh(profile)
 
-                proto_profile = _proto_profile(data)
-                return accounts_pb2.UpdateProfileResponse(profile=proto_profile)
+                    proto_profile = _proto_profile(data)
+                    return accounts_pb2.UpdateProfileResponse(profile=proto_profile)
+            return accounts_pb2.UpdateProfileResponse()
         except Exception as e:
             logger.error("Failed to update profile for user %s: %s", user_id, str(e))
             context.set_code(grpc.StatusCode.INTERNAL)
@@ -146,25 +150,27 @@ class AccountsServicer(accounts_pb2_grpc.AccountsServiceServicer):
             return accounts_pb2.UploadAvatarResponse()
 
         try:
-            async for db in get_db():
-                result = await db.execute(select(UserAvatar).where(UserAvatar.user_id == user_id))
-                avatar = result.scalar_one_or_none()
+            async with aclosing(get_db()) as db_gen:
+                async for db in db_gen:
+                    result = await db.execute(select(UserAvatar).where(UserAvatar.user_id == user_id))
+                    avatar = result.scalar_one_or_none()
 
-                if avatar:
-                    avatar.image = request.image_data
-                    avatar.content_type = request.content_type or "image/png"
-                else:
-                    avatar = UserAvatar(
-                        user_id=user_id,
-                        image=request.image_data,
-                        content_type=request.content_type or "image/png",
-                    )
-                    db.add(avatar)
+                    if avatar:
+                        avatar.image = request.image_data
+                        avatar.content_type = request.content_type or "image/png"
+                    else:
+                        avatar = UserAvatar(
+                            user_id=user_id,
+                            image=request.image_data,
+                            content_type=request.content_type or "image/png",
+                        )
+                        db.add(avatar)
 
-                await db.commit()
+                    await db.commit()
 
-                photo_url = f"/accounts/{user_id}/avatar"
-                return accounts_pb2.UploadAvatarResponse(photo_url=photo_url)
+                    photo_url = f"/accounts/{user_id}/avatar"
+                    return accounts_pb2.UploadAvatarResponse(photo_url=photo_url)
+            return accounts_pb2.UploadAvatarResponse()
         except Exception as e:
             logger.error("Failed to upload avatar for user %s: %s", user_id, str(e))
             context.set_code(grpc.StatusCode.INTERNAL)
@@ -197,16 +203,22 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
             pass
 
 
-async def serve(port: int = settings.ACCOUNTS_GRPC_PORT) -> None:
-    """Start gRPC server."""
-    server = grpc.aio.server(futures.ThreadPoolExecutor(max_workers=10))
+async def start_grpc_server(port: int | None = None) -> grpc.aio.Server:
+    """Create and start the async gRPC server on the current event loop."""
+    resolved_port = port or settings.ACCOUNTS_GRPC_PORT
+    server = grpc.aio.server()
     accounts_pb2_grpc.add_AccountsServiceServicer_to_server(AccountsServicer(), server)
     health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
 
-    server.add_insecure_port(f"[::]:{port}")
-    logger.info("Accounts gRPC server started on port %d", port)
-
+    server.add_insecure_port(f"[::]:{resolved_port}")
     await server.start()
+    logger.info("Accounts gRPC server started on port %d", resolved_port)
+    return server
+
+
+async def serve(port: int = settings.ACCOUNTS_GRPC_PORT) -> None:
+    """Start gRPC server and block until termination."""
+    server = await start_grpc_server(port)
     try:
         await server.wait_for_termination()
     except asyncio.CancelledError:

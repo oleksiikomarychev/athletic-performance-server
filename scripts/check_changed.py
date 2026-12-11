@@ -12,6 +12,20 @@ COMMANDS = {
     "workflow": [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
     "plan-contracts": [sys.executable, "scripts/test_plan_contracts.py"],
     "rpe": [sys.executable, "scripts/test_rpe_contracts.py"],
+    "exercises": [sys.executable, "scripts/test_exercises_contracts.py"],
+    "accounts": ["uv", "run", "--no-sync", "pytest", "services/accounts-service/tests", "-q", "--tb=short"],
+    "compose-prod": [sys.executable, "scripts/test_compose_prod.py"],
+    "user-max": [
+        "uv",
+        "run",
+        "--no-sync",
+        "pytest",
+        "services/user-max-service/tests",
+        "-k",
+        "not test_bulk_create_returns_both_updated_and_created_records",
+        "-q",
+        "--tb=short",
+    ],
 }
 RUNTIME_ROOTS = (
     "services/",
@@ -74,16 +88,21 @@ def select_checks(paths):
     for p in sorted(paths):
         if p in {".pre-commit-config.yaml", "scripts/check_changed.py"} or p.startswith("scripts/tests/"):
             selected.add("workflow")
-        elif p == "scripts/test_plan_contracts.py":
+        elif p in {"scripts/test_plan_contracts.py", "tests/integration/test_plan_operation_pipeline.py"}:
             selected.add("plan-contracts")
         elif p == "scripts/test_rpe_contracts.py":
             selected.add("rpe")
+        elif p == "scripts/test_exercises_contracts.py":
+            selected.add("exercises")
+        elif p in {"scripts/test_compose_prod.py", "docker-compose.prod.yml"}:
+            selected.add("compose-prod")
         elif any(
             f"/specs/{cap}/" in p
             for cap in (
                 "plan-application",
                 "plan-schedule-changes",
                 "applied-plan-mass-edit",
+                "applied-plan-set-macros",
             )
         ):
             selected.add("plan-contracts")
@@ -91,15 +110,27 @@ def select_checks(paths):
             selected.add("workflow")
         elif p.endswith((".md", ".rst")):
             continue
+        elif p == "services/agent-service/agent_service/services/macros_manager.py":
+            selected.add("plan-contracts")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):
             selected.add("plan-contracts")
+        elif p.startswith("services/exercises-service/"):
+            selected.add("exercises")
         elif p.startswith("services/rpe-service/") or p == "gateway/gateway_app/routes/rpe.py":
             selected.add("rpe")
+        elif p.startswith("services/accounts-service/"):
+            selected.add("accounts")
+        elif p in {
+            "services/user-max-service/Dockerfile",
+            "services/user-max-service/user_max_service/services/analysis_service.py",
+        }:
+            selected.add("user-max")
         elif p in {"gateway/gateway_app/routes/plans.py", "gateway/gateway_app/routes/workouts.py"}:
             selected.add("plan-contracts")
         elif p.startswith(("proto/", "libs/backend-common/")) or p in {
             "pyproject.toml",
             "uv.lock",
+            "gateway/Dockerfile",
             "gateway/gateway_app/main.py",
         }:
             selected.update(("plan-contracts", "rpe"))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -26,6 +27,10 @@ configure_logging()
 logger = structlog.get_logger(__name__)
 
 
+def _embedded_grpc_enabled() -> bool:
+    return (os.getenv("ENABLE_GRPC_SERVER", "false") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown lifecycle events."""
@@ -41,9 +46,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.warning("plans_database_init_skipped_or_failed", exc_info=True)
 
     await init_redis()
-    yield
-    logger.info("plans_service_stopping")
-    await close_redis()
+
+    grpc_server = None
+    if _embedded_grpc_enabled():
+        from .grpc_server import start_grpc_server
+
+        grpc_server = await start_grpc_server()
+
+    try:
+        yield
+    finally:
+        logger.info("plans_service_stopping")
+        if grpc_server is not None:
+            try:
+                await grpc_server.stop(grace=5.0)
+            except Exception:
+                logger.warning("plans_grpc_server_stop_failed", exc_info=True)
+        await close_redis()
 
 
 tags_metadata = [

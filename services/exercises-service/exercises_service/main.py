@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -36,6 +37,10 @@ async def preload_exercise_cache(redis_client: RedisClient) -> None:
         logger.warning("Failed to preload exercise cache", error=str(e))
 
 
+def _embedded_grpc_enabled() -> bool:
+    return (os.getenv("ENABLE_GRPC_SERVER", "false") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown lifecycle events."""
@@ -43,10 +48,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if redis_client.is_connected():
         await preload_exercise_cache(redis_client)
     await ExerciseService.load_muscle_metadata()
-    yield
-    redis_client = await get_redis_client()
-    if redis_client.is_connected():
-        await redis_client.close()
+
+    grpc_server = None
+    if _embedded_grpc_enabled():
+        from exercises_service.grpc_server import start_grpc_server
+
+        grpc_server = await start_grpc_server()
+
+    try:
+        yield
+    finally:
+        if grpc_server is not None:
+            try:
+                await grpc_server.stop(grace=5.0)
+            except Exception:
+                logger.warning("Failed to stop Exercises gRPC server", exc_info=True)
+        redis_client = await get_redis_client()
+        if redis_client.is_connected():
+            await redis_client.close()
 
 
 app = create_service_app(
