@@ -10,7 +10,7 @@ services:
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
       - MALLOC_ARENA_MAX=2
       - ENABLE_GRPC_SERVER=true
-    mem_limit: 128m
+    mem_limit: 512m
     restart: always
     networks:
       - workout-net
@@ -41,7 +41,7 @@ services:
       - CELERY_PLANS_QUEUE=plans.tasks
     volumes:
       - plans_data:/app/data
-    mem_limit: 192m
+    mem_limit: 512m
     restart: always
     depends_on:
       redis:
@@ -67,7 +67,7 @@ services:
       - PLANS_REDIS_PASSWORD=${REDIS_PASSWORD:?}
       - APP_ENV=production
       - MALLOC_ARENA_MAX=2
-    mem_limit: 192m
+    mem_limit: 512m
     depends_on:
       redis:
         condition: service_healthy
@@ -93,7 +93,7 @@ services:
       - WORKOUTS_REDIS_PASSWORD=${REDIS_PASSWORD:?}
       - APP_ENV=production
       - MALLOC_ARENA_MAX=2
-    mem_limit: 192m
+    mem_limit: 512m
     depends_on:
       redis:
         condition: service_healthy
@@ -121,7 +121,7 @@ services:
       - EXERCISES_MEDIA_DIR=/app/data/exercise_media
     volumes:
       - exercises_data:/app/data
-    mem_limit: 192m
+    mem_limit: 512m
     restart: always
     depends_on:
       redis:
@@ -152,7 +152,7 @@ services:
       MALLOC_ARENA_MAX: "2"
     expose:
       - "8000"
-    mem_limit: 256m
+    mem_limit: 512m
     depends_on:
       exercises-service:
         condition: service_started
@@ -189,7 +189,7 @@ services:
       - MALLOC_ARENA_MAX=2
     volumes:
       - user_max_data:/app/data
-    mem_limit: 160m
+    mem_limit: 512m
     restart: always
     networks:
       - workout-net
@@ -217,7 +217,7 @@ services:
       - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?}@redis:6379/4
     volumes:
       - workouts_data:/app/data
-    mem_limit: 192m
+    mem_limit: 512m
     depends_on:
       redis:
         condition: service_healthy
@@ -239,7 +239,7 @@ services:
       - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0}
       - MALLOC_ARENA_MAX=2
       - ENABLE_GRPC_SERVER=true
-    mem_limit: 160m
+    mem_limit: 512m
     restart: always
     networks:
       - workout-net
@@ -256,7 +256,7 @@ services:
       ]
     volumes:
       - redis_data:/data
-    mem_limit: 160m
+    mem_limit: 512m
     restart: always
     healthcheck:
       test: ["CMD", "sh", "-c", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping"]
