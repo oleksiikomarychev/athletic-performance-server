@@ -55,6 +55,18 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(p=p):
                 self.assertEqual(gate.select_checks({p}), (["exercises"], []))
 
+    def test_known_nginx_area_selects_nginx_edge(self):
+        for p, expected in (
+            ("nginx/nginx.conf", ["nginx-edge"]),
+            ("nginx/templates/default.conf.template", ["nginx-edge"]),
+            ("scripts/test_nginx_edge.py", ["nginx-edge"]),
+            ("openspec/specs/edge-reverse-proxy/spec.md", ["nginx-edge"]),
+            ("openspec/specs/edge-media-delivery/spec.md", ["nginx-edge"]),
+            ("docker-compose.yml", ["compose-observability", "nginx-edge"]),
+        ):
+            with self.subTest(p=p):
+                self.assertEqual(gate.select_checks({p}), (expected, []))
+
     def test_unknown_runtime_and_requirements_are_not_docs(self):
         for p in ("services/crm-service/crm_service/main.py", "analytics/test.sql", "requirements.txt"):
             with self.subTest(p=p):

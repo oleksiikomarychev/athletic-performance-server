@@ -1,0 +1,3 @@
+# Edge rate-limiting zones configured via environment variables.
+limit_req_zone $edge_limit_key zone=api_edge:10m rate=${NGINX_API_RATE_LIMIT};
+limit_req_zone $edge_limit_key zone=media_edge:10m rate=50r/s;

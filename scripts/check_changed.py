@@ -17,6 +17,7 @@ COMMANDS = {
     "agent": ["uv", "run", "--no-sync", "pytest", "services/agent-service/tests", "-q", "--tb=short"],
     "compose-prod": [sys.executable, "scripts/test_compose_prod.py"],
     "compose-observability": [sys.executable, "scripts/test_compose_observability.py"],
+    "nginx-edge": [sys.executable, "scripts/test_nginx_edge.py"],
     "user-max": [
         "uv",
         "run",
@@ -32,6 +33,7 @@ COMMANDS = {
 RUNTIME_ROOTS = (
     "services/",
     "gateway/",
+    "nginx/",
     "libs/",
     "proto/",
     "scripts/",
@@ -102,6 +104,12 @@ def select_checks(paths):
             "analytics/langfuse/"
         ):
             selected.add("compose-observability")
+            if p == "docker-compose.yml":
+                selected.add("nginx-edge")
+        elif p == "scripts/test_nginx_edge.py" or p.startswith("nginx/"):
+            selected.add("nginx-edge")
+        elif any(f"/specs/{cap}/" in p for cap in ("edge-reverse-proxy", "edge-media-delivery")):
+            selected.add("nginx-edge")
         elif any(
             f"/specs/{cap}/" in p
             for cap in (

@@ -1,0 +1,203 @@
+server {
+    listen 80;
+    server_name _;
+
+    # Dynamic DNS resolution inside Docker network so optional upstreams can be
+    # absent at startup or recreated without restarting Nginx.
+    resolver ${NGINX_DNS_RESOLVER} valid=${NGINX_DNS_VALID} ipv6=off;
+    resolver_timeout 5s;
+
+    # Covers 25MB exercise GIF uploads + multipart overhead, avatars, and Hevy CSV imports.
+    client_max_body_size ${NGINX_CLIENT_MAX_BODY_SIZE};
+
+    # Default upstream timeouts inherited by locations and overridden for slow/WS routes.
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 65s;
+    proxy_read_timeout 65s;
+
+    include /etc/nginx/includes/security_headers.conf;
+
+    set $gateway_upstream "${NGINX_GATEWAY_UPSTREAM}";
+    set $agent_upstream "${NGINX_AGENT_UPSTREAM}";
+    set $messaging_upstream "${NGINX_MESSAGING_UPSTREAM}";
+    set $rustfs_upstream "${NGINX_RUSTFS_UPSTREAM}";
+
+    # Independent Nginx liveness endpoint (separate from gateway /api/v1/health).
+    location = /nginx-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Block internal/metrics endpoints at the external edge; Prometheus scrapes
+    # gateway:8000/metrics directly inside workout-net.
+    location = /metrics {
+        return 403;
+    }
+
+    location ^~ /metrics/ {
+        return 403;
+    }
+
+    location = /internal {
+        return 403;
+    }
+
+    location ^~ /internal/ {
+        return 403;
+    }
+
+    # WebSocket endpoints for AI agent-service (verifies Firebase JWT token query param).
+    location = /chat/ws {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_pass $agent_upstream;
+    }
+
+    location = /chat/simple {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_pass $agent_upstream;
+    }
+
+    # WebSocket endpoint for messaging-service (local dev passthrough; requires auth
+    # hardening in a separate ACCESS change before production exposure).
+    location = /messaging/ws {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_pass $messaging_upstream;
+    }
+
+    # Long-running synchronous plan application (gateway _PLANS_APPLY_TIMEOUT = 180s).
+    location ~ ^/api/v1/plans/applied-plans/apply/ {
+        limit_req zone=api_edge burst=${NGINX_API_RATE_BURST} nodelay;
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_read_timeout ${NGINX_PLANS_APPLY_READ_TIMEOUT};
+        proxy_send_timeout ${NGINX_PLANS_APPLY_READ_TIMEOUT};
+        proxy_pass $gateway_upstream;
+    }
+
+    # Public user avatars cached by full request URI (includes ?v=<timestamp>).
+    location ~ ^/api/v1/avatars/[^/]+\.png$ {
+        limit_req zone=media_edge burst=100 nodelay;
+        include /etc/nginx/includes/proxy_common.conf;
+        include /etc/nginx/includes/security_headers.conf;
+        proxy_set_header Connection "";
+        proxy_cache media_cache;
+        proxy_cache_methods GET HEAD;
+        proxy_cache_key "$scheme$proxy_host$request_uri";
+        proxy_cache_valid 200 1h;
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_lock on;
+        add_header X-Cache-Status $upstream_cache_status always;
+        proxy_pass $gateway_upstream;
+    }
+
+    # Public exercise media: cache GET/HEAD while letting POST uploads bypass cache.
+    location ~ ^/api/v1/exercises/definitions/[0-9]+/media/(image|gif)$ {
+        limit_req zone=media_edge burst=100 nodelay;
+        include /etc/nginx/includes/proxy_common.conf;
+        include /etc/nginx/includes/security_headers.conf;
+        proxy_set_header Connection "";
+        proxy_cache media_cache;
+        proxy_cache_methods GET HEAD;
+        proxy_cache_key "$scheme$proxy_host$request_uri";
+        proxy_cache_valid 200 ${NGINX_EXERCISE_MEDIA_CACHE_TTL};
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_lock on;
+        add_header X-Cache-Status $upstream_cache_status always;
+        proxy_pass $gateway_upstream;
+    }
+
+    # Read-only proxy for dedicated RustFS media bucket only (isolated from langfuse bucket).
+    location = /media/ {
+        return 404;
+    }
+
+    location ^~ /media/ {
+        limit_except GET HEAD {
+            deny all;
+        }
+        limit_req zone=media_edge burst=100 nodelay;
+        include /etc/nginx/includes/security_headers.conf;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
+        proxy_set_header X-Request-ID $req_id;
+        proxy_set_header X-Internal-Secret "";
+        proxy_next_upstream off;
+        proxy_intercept_errors off;
+        proxy_redirect off;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 65s;
+        proxy_read_timeout 65s;
+        proxy_cache media_cache;
+        proxy_cache_methods GET HEAD;
+        proxy_cache_key "$scheme$proxy_host/${MEDIA_S3_BUCKET}$request_uri";
+        proxy_cache_valid 200 1h;
+        proxy_cache_lock on;
+        add_header X-Cache-Status $upstream_cache_status always;
+        rewrite ^/media/(.+)$ /${MEDIA_S3_BUCKET}/$1 break;
+        proxy_pass $rustfs_upstream;
+    }
+
+    # Core REST API (CORS managed exclusively by gateway).
+    location /api/v1/ {
+        limit_req zone=api_edge burst=${NGINX_API_RATE_BURST} nodelay;
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    # Stripe checkout & Connect return HTML pages served by gateway.
+    location ^~ /payment/ {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    location ^~ /stripe/connect/ {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    # Gateway OpenAPI documentation endpoints.
+    location = /openapi.json {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    location ^~ /docs {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    location ^~ /redoc {
+        include /etc/nginx/includes/proxy_common.conf;
+        proxy_set_header Connection "";
+        proxy_pass $gateway_upstream;
+    }
+
+    location / {
+        return 404;
+    }
+}
