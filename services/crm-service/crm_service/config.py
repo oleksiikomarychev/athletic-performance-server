@@ -11,17 +11,19 @@ class Settings(BaseSettings):
 
     CRM_DATABASE_URL: str = os.getenv(
         "CRM_DATABASE_URL",
-        os.getenv("DATABASE_URL", "sqlite+aiosqlite:///:memory:"),
+        os.getenv("DATABASE_URL", ""),
     )
+    LINK_PENDING_TTL_DAYS: int = int(os.getenv("LINK_PENDING_TTL_DAYS", "7"))
+    LINK_ACCEPTED_TTL_HOURS: int = int(os.getenv("LINK_ACCEPTED_TTL_HOURS", "72"))
+    ENTITLEMENT_GRACE_PERIOD_DAYS: int = int(os.getenv("ENTITLEMENT_GRACE_PERIOD_DAYS", "3"))
+    RATING_SYNC_INTERVAL_SECONDS: int = int(os.getenv("RATING_SYNC_INTERVAL_SECONDS", "60"))
     WORKOUTS_SERVICE_URL: str = os.getenv("WORKOUTS_SERVICE_URL", "http://workouts-service:8004")
     PLANS_SERVICE_URL: str = os.getenv("PLANS_SERVICE_URL", "http://plans-service:8005")
     EXERCISES_SERVICE_URL: str = os.getenv("EXERCISES_SERVICE_URL", "http://exercises-service:8002")
     AGENT_SERVICE_URL: str = os.getenv("AGENT_SERVICE_URL", "http://agent-service:8006")
     ACCOUNTS_SERVICE_URL: str = os.getenv("ACCOUNTS_SERVICE_URL", "http://accounts-service:8007")
 
-    MESSAGING_GATEWAY_URL: str = os.getenv(
-        "MESSAGING_GATEWAY_URL", "http://gateway:8000/api/v1/messaging"
-    )
+    MESSAGING_GATEWAY_URL: str = os.getenv("MESSAGING_GATEWAY_URL", "http://gateway:8000/api/v1/messaging")
     INTERNAL_GATEWAY_SECRET: str = os.getenv("INTERNAL_GATEWAY_SECRET", "")
 
     STRIPE_SECRET_KEY: str = os.getenv("STRIPE_SECRET_KEY", "")

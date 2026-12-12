@@ -11,9 +11,20 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {
     "workflow": [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
     "plan-contracts": [sys.executable, "scripts/test_plan_contracts.py"],
+    "coaching-contracts": [sys.executable, "scripts/test_coaching_contracts.py"],
     "rpe": [sys.executable, "scripts/test_rpe_contracts.py"],
     "exercises": [sys.executable, "scripts/test_exercises_contracts.py"],
-    "accounts": ["uv", "run", "--no-sync", "pytest", "services/accounts-service/tests", "-q", "--tb=short"],
+    "accounts": [
+        "uv",
+        "run",
+        "--no-sync",
+        "pytest",
+        "services/accounts-service/tests",
+        "services/plans-service/tests/test_coach_eligibility.py",
+        "tests/integration/test_public_training_visibility.py",
+        "-q",
+        "--tb=short",
+    ],
     "agent": ["uv", "run", "--no-sync", "pytest", "services/agent-service/tests", "-q", "--tb=short"],
     "compose-prod": [sys.executable, "scripts/test_compose_prod.py"],
     "compose-observability": [sys.executable, "scripts/test_compose_observability.py"],
@@ -94,6 +105,14 @@ def select_checks(paths):
             selected.add("workflow")
         elif p in {"scripts/test_plan_contracts.py", "tests/integration/test_plan_operation_pipeline.py"}:
             selected.add("plan-contracts")
+        elif p in {
+            "scripts/test_coaching_contracts.py",
+            "tests/integration/test_coaching_contracts.py",
+            "tests/e2e/test_crm.py",
+            "gateway/gateway_app/routes/crm.py",
+            "gateway/gateway_app/routes/messaging.py",
+        }:
+            selected.add("coaching-contracts")
         elif p == "scripts/test_rpe_contracts.py":
             selected.add("rpe")
         elif p == "scripts/test_exercises_contracts.py":
@@ -120,6 +139,11 @@ def select_checks(paths):
             )
         ):
             selected.add("plan-contracts")
+        elif any(
+            f"/specs/{cap}/" in p
+            for cap in ("coaching-relationships", "coaching-entitlements", "coach-reputation-and-reviews")
+        ):
+            selected.add("coaching-contracts")
         elif "/specs/change-verification/" in p or p == "openspec/config.yaml":
             selected.add("workflow")
         elif p.endswith((".md", ".rst")):
@@ -128,12 +152,20 @@ def select_checks(paths):
             selected.update(("plan-contracts", "agent"))
         elif p.startswith("services/agent-service/"):
             selected.add("agent")
+        elif p.startswith(("services/crm-service/", "messaging-service/")):
+            selected.add("coaching-contracts")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):
             selected.add("plan-contracts")
         elif p.startswith("services/exercises-service/"):
             selected.add("exercises")
         elif p.startswith("services/rpe-service/") or p == "gateway/gateway_app/routes/rpe.py":
             selected.add("rpe")
+        elif p in {
+            "gateway/gateway_app/routes/analytics.py",
+            "tests/integration/test_public_training_visibility.py",
+            "services/plans-service/tests/test_coach_eligibility.py",
+        } or any(f"/specs/{cap}/" in p for cap in ("public-training-visibility", "coach-marketplace-discovery")):
+            selected.add("accounts")
         elif p.startswith("services/accounts-service/"):
             selected.add("accounts")
         elif p in {

@@ -13,6 +13,7 @@ from models import Channel, ChannelMember
 from outbox import create_outbox_event
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 from utils import firebase_uid_to_uuid
 
@@ -176,6 +177,7 @@ async def create_channel(
         member_uuids = [firebase_uid_to_uuid(m) for m in request.members]
         if creator_uuid not in member_uuids:
             request.members.append(user_id)
+            member_uuids.append(creator_uuid)
 
         # Re-validate member count after adding creator
         if request.type == "direct" and len(request.members) != 2:
@@ -184,12 +186,49 @@ async def create_channel(
         if request.type == "group" and len(request.members) > 100:
             raise HTTPException(status_code=422, detail="Group channels cannot have more than 100 members")
 
+        direct_pair_key: str | None = None
+        if request.type == "direct":
+            direct_pair_key = ":".join(sorted(str(u) for u in member_uuids))
+            existing = (
+                db.query(Channel).filter(Channel.type == "direct", Channel.direct_pair_key == direct_pair_key).first()
+            )
+            if existing is not None:
+                updated = False
+                if request.context_resource:
+                    existing.context_resource = request.context_resource
+                    updated = True
+                if request.metadata:
+                    merged_meta = dict(existing.channel_metadata or {})
+                    merged_meta.update(request.metadata)
+                    existing.channel_metadata = merged_meta
+                    updated = True
+                if updated:
+                    existing.updated_at = datetime.utcnow()
+                    db.commit()
+                    db.refresh(existing)
+                members = db.query(ChannelMember).filter(ChannelMember.channel_id == existing.id).all()
+                return ChannelResponse(
+                    id=str(existing.id),
+                    type=existing.type,
+                    name=existing.name,
+                    app_id=existing.app_id,
+                    context_resource=existing.context_resource,
+                    metadata=existing.channel_metadata,
+                    created_at=existing.created_at,
+                    updated_at=existing.updated_at,
+                    members=[
+                        ChannelMemberResponse(user_id=str(m.user_id), joined_at=m.joined_at, left_at=m.left_at)
+                        for m in members
+                    ],
+                )
+
         # Create channel
         channel = Channel(
             id=uuid4(),
             type=request.type,
             name=request.name,
             app_id=request.app_id or x_app_id,
+            direct_pair_key=direct_pair_key,
             context_resource=request.context_resource,
             channel_metadata=request.metadata,
             created_at=datetime.utcnow(),
@@ -227,9 +266,35 @@ async def create_channel(
             payload=event_payload,
         )
 
-        # Commit transaction
-        db.commit()
-        db.refresh(channel)
+        # Commit transaction (handle concurrent direct channel creation race)
+        try:
+            db.commit()
+            db.refresh(channel)
+        except IntegrityError:
+            db.rollback()
+            if direct_pair_key is not None:
+                existing = (
+                    db.query(Channel)
+                    .filter(Channel.type == "direct", Channel.direct_pair_key == direct_pair_key)
+                    .first()
+                )
+                if existing is not None:
+                    members = db.query(ChannelMember).filter(ChannelMember.channel_id == existing.id).all()
+                    return ChannelResponse(
+                        id=str(existing.id),
+                        type=existing.type,
+                        name=existing.name,
+                        app_id=existing.app_id,
+                        context_resource=existing.context_resource,
+                        metadata=existing.channel_metadata,
+                        created_at=existing.created_at,
+                        updated_at=existing.updated_at,
+                        members=[
+                            ChannelMemberResponse(user_id=str(m.user_id), joined_at=m.joined_at, left_at=m.left_at)
+                            for m in members
+                        ],
+                    )
+            raise
 
         # Load members for response
         members = db.query(ChannelMember).filter(ChannelMember.channel_id == channel.id).all()

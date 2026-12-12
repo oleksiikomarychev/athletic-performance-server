@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     JSON,
@@ -13,9 +13,14 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 
 from ..database import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
 class CoachAthleteLink(Base):
@@ -24,17 +29,25 @@ class CoachAthleteLink(Base):
     id = Column(Integer, primary_key=True, index=True)
     coach_id = Column(String(255), nullable=False, index=True)
     athlete_id = Column(String(255), nullable=False, index=True)
-    status = Column(String(32), nullable=False, default="active", index=True)
+    status = Column(String(32), nullable=False, default="pending", index=True)
     note = Column(Text, nullable=True)
     channel_id = Column(String(255), nullable=True, index=True)
 
-    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
     ended_at = Column(DateTime(timezone=True), nullable=True)
     ended_reason = Column(Text, nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("coach_id", "athlete_id", name="uq_coach_athlete_pair"),
+        Index(
+            "uq_one_live_link_per_athlete",
+            "athlete_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'accepted', 'active')"),
+        ),
+        Index("ix_coach_athlete_pair", "coach_id", "athlete_id"),
         Index("ix_coach_status", "coach_id", "status"),
         Index("ix_athlete_status", "athlete_id", "status"),
         Index("ix_coach_athlete_channel", "channel_id"),

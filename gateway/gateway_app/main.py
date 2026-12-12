@@ -60,7 +60,6 @@ logger = structlog.get_logger(__name__)
 SERVICE_NAME = os.getenv("SERVICE_NAME", "api-gateway")
 
 
-
 try:
     import firebase_admin
     from firebase_admin import auth, credentials
@@ -165,7 +164,12 @@ def _forward_query_params(request: Request) -> list[tuple[str, str]]:
 
 async def _proxy_request(request: Request, target_url: str, headers: dict[str, str]) -> Response:
     """Proxy HTTP request to a backend service and return the response."""
-    timeout = httpx.Timeout(connect=_DEFAULT_CONNECT_TIMEOUT, read=_DEFAULT_PROXY_TIMEOUT, write=_DEFAULT_PROXY_TIMEOUT, pool=_DEFAULT_PROXY_TIMEOUT)
+    timeout = httpx.Timeout(
+        connect=_DEFAULT_CONNECT_TIMEOUT,
+        read=_DEFAULT_PROXY_TIMEOUT,
+        write=_DEFAULT_PROXY_TIMEOUT,
+        pool=_DEFAULT_PROXY_TIMEOUT,
+    )
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         body = await request.body()
         response = await client.request(
@@ -899,16 +903,25 @@ async def _fetch_target_profile(user_id: str) -> dict:
     if not ACCOUNTS_SERVICE_URL:
         raise HTTPException(status_code=503, detail="Accounts service unavailable")
     target_url = f"{ACCOUNTS_SERVICE_URL}/profile/{user_id}"
-    async with httpx.AsyncClient(timeout=_DEFAULT_PROXY_TIMEOUT, follow_redirects=True) as client:
-        resp = await client.get(target_url)
+    try:
+        async with httpx.AsyncClient(timeout=_DEFAULT_PROXY_TIMEOUT, follow_redirects=True) as client:
+            resp = await client.get(target_url)
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail="Accounts service unavailable") from exc
     if resp.status_code == 404:
         raise HTTPException(status_code=404, detail="User profile not found")
+    if resp.status_code == 410:
+        raise HTTPException(status_code=410, detail="Account deleted")
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Failed to fetch target profile")
-    data = resp.json()
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Invalid profile response format") from exc
     if not isinstance(data, dict):
         raise HTTPException(status_code=502, detail="Invalid profile response format")
     return data
+
 
 async def purge_service(service: str, user_id: str):
     service_url = f"http://{service}-service/internal/users/{user_id}/purge"
@@ -917,9 +930,10 @@ async def purge_service(service: str, user_id: str):
     response.raise_for_status()
     return response.json
 
+
 @app.post("/internal/users/{user_id}/purge-all")
 async def purge_user_all_services(user_id: str, x_internal_secret: str = Header(None, alias="X-Internal-Secret")):
-    expected_secret = (os.getenv("INTERNAL_GATEWAY_SECRET"))
+    expected_secret = os.getenv("INTERNAL_GATEWAY_SECRET")
     if not expected_secret or x_internal_secret != expected_secret:
         raise HTTPException(status_code=403, detail="Invalid internal secret")
     services = [
@@ -936,7 +950,7 @@ async def purge_user_all_services(user_id: str, x_internal_secret: str = Header(
     failed_serives = []
     for service in services:
         try:
-            result = await purge_service(service, user_id)
+            await purge_service(service, user_id)
             results[service] = "success"
         except Exception as e:
             failed_serives.append(service)
@@ -946,6 +960,7 @@ async def purge_user_all_services(user_id: str, x_internal_secret: str = Header(
         raise HTTPException(status_code=500, detail=f"Failed to purge services: {failed_serives}")
 
     return {"status": "success", "result": results}
+
 
 app.include_router(rpe_router)
 app.include_router(exercises_core_router)

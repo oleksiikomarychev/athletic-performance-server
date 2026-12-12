@@ -491,3 +491,18 @@ class CoachingEligibilityResponse(BaseModel):
     threshold: int
     max_unique_adopters: int
     best_root_plan_id: int | None = None
+
+
+class AuthorPublicPlanItem(BaseModel):
+    id: int
+    name: str
+    duration_weeks: int
+    primary_goal: str | None = None
+    intended_experience_level: str | None = None
+    unique_adopters: int = 0
+
+
+class AuthorPublicPlansResponse(BaseModel):
+    author_user_id: str
+    plans: list[AuthorPublicPlanItem] = Field(default_factory=list)
+    total: int = 0

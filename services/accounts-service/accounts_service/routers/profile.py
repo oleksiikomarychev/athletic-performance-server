@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
+
 import stripe
 import structlog
 from backend_common.http_client import ServiceClient
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -17,15 +19,21 @@ from ..schemas import (
     CoachingEligibilityResponse,
     CoachingProfileUpdateRequest,
     CoachingRatingUpdate,
+    InternalBillingProfileResponse,
     ProfileResponse,
     ProfileUpdateRequest,
+    PublicProfileResponse,
     SettingsResponse,
     SettingsUpdateRequest,
 )
 from ..services.profile_service import (
+    build_internal_billing_response,
     build_profile_response,
+    build_public_profile_response,
     ensure_coaching_profile,
     ensure_profile_and_settings,
+    get_existing_profile_data,
+    normalize_tags,
     parse_unit_system,
 )
 
@@ -35,9 +43,11 @@ if settings.STRIPE_SECRET_KEY:
     stripe.api_key = settings.STRIPE_SECRET_KEY
 
 router = APIRouter(prefix="/profile", tags=["profile"])
+internal_profile_router = APIRouter(prefix="/internal/profile", tags=["internal-profile"])
 
 
 # --- Current User Profile Endpoints (/profile/me) ---
+
 
 @router.get("/me", response_model=ProfileResponse)
 async def get_profile_me(
@@ -175,8 +185,51 @@ async def update_coaching_profile_me(
     coaching = await ensure_coaching_profile(db, user_id)
     modified = False
 
+    if payload.tagline is not None:
+        coaching.tagline = payload.tagline.strip() or None
+        modified = True
+
+    if payload.description is not None:
+        coaching.description = payload.description.strip() or None
+        modified = True
+
+    if payload.specializations is not None:
+        coaching.specializations = normalize_tags(payload.specializations)
+        modified = True
+
+    if payload.languages is not None:
+        coaching.languages = normalize_tags(payload.languages)
+        modified = True
+
+    if payload.rate_plan is not None:
+        rp = payload.rate_plan
+        rp_data = rp.model_dump(exclude_unset=True)
+        if "amount_minor" in rp_data:
+            coaching.rate_amount_minor = rp_data.get("amount_minor")
+            modified = True
+
     if payload.enabled is not None:
         if payload.enabled:
+            if not bool(data.profile.is_public):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Profile must be public to enable coaching",
+                )
+            missing_fields: list[str] = []
+            if not (coaching.tagline and coaching.tagline.strip()):
+                missing_fields.append("tagline")
+            if not list(coaching.specializations or []):
+                missing_fields.append("specializations")
+            if not list(coaching.languages or []):
+                missing_fields.append("languages")
+            if coaching.rate_amount_minor is None or int(coaching.rate_amount_minor) <= 0:
+                missing_fields.append("rate_plan.amount_minor")
+            if missing_fields:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Complete required coaching fields before publishing: {', '.join(missing_fields)}",
+                )
+
             if not settings.PLANS_SERVICE_URL:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -219,29 +272,6 @@ async def update_coaching_profile_me(
                 )
         coaching.enabled = payload.enabled
         modified = True
-
-    if payload.tagline is not None:
-        coaching.tagline = payload.tagline.strip() or None
-        modified = True
-
-    if payload.description is not None:
-        coaching.description = payload.description.strip() or None
-        modified = True
-
-    if payload.specializations is not None:
-        coaching.specializations = [s.strip() for s in payload.specializations if s and s.strip()]
-        modified = True
-
-    if payload.languages is not None:
-        coaching.languages = [s.strip() for s in payload.languages if s and s.strip()]
-        modified = True
-
-    if payload.rate_plan is not None:
-        rp = payload.rate_plan
-        rp_data = rp.model_dump(exclude_unset=True)
-        if "amount_minor" in rp_data:
-            coaching.rate_amount_minor = rp_data.get("amount_minor")
-            modified = True
 
     if modified:
         await db.commit()
@@ -318,6 +348,7 @@ async def create_stripe_connect_onboarding_link(
 # --- Settings Endpoints (/profile/settings) ---
 # NOTE: Must be defined before /{user_id} to avoid path collision!
 
+
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings(
     user_id: str = Depends(get_current_user_id),
@@ -330,6 +361,9 @@ async def get_settings(
         locale=data.settings.locale,
         timezone=data.settings.timezone,
         notifications_enabled=data.settings.notifications_enabled,
+        training_data_public=bool(
+            True if getattr(data.settings, "training_data_public", None) is None else data.settings.training_data_public
+        ),
         created_at=data.settings.created_at,
         updated_at=data.settings.updated_at,
     )
@@ -362,6 +396,10 @@ async def update_settings(
         curr_settings.notifications_enabled = payload.notifications_enabled
         modified = True
 
+    if payload.training_data_public is not None:
+        curr_settings.training_data_public = payload.training_data_public
+        modified = True
+
     if modified:
         await db.commit()
         await db.refresh(curr_settings)
@@ -372,6 +410,9 @@ async def update_settings(
         locale=curr_settings.locale,
         timezone=curr_settings.timezone,
         notifications_enabled=curr_settings.notifications_enabled,
+        training_data_public=bool(
+            True if getattr(curr_settings, "training_data_public", None) is None else curr_settings.training_data_public
+        ),
         created_at=curr_settings.created_at,
         updated_at=curr_settings.updated_at,
     )
@@ -379,14 +420,29 @@ async def update_settings(
 
 # --- User Specific Dynamic Endpoints (/profile/{user_id}) ---
 
-@router.get("/{user_id}", response_model=ProfileResponse)
+
+@router.get("/{user_id}", response_model=PublicProfileResponse)
 async def get_profile_by_id(
     user_id: str,
     db: AsyncSession = Depends(get_db),
-) -> ProfileResponse:
-    """Get public profile by user ID."""
-    data = await ensure_profile_and_settings(db, user_id)
-    return build_profile_response(data)
+) -> PublicProfileResponse:
+    """Get public profile projection by user ID without creating missing rows."""
+    data = await get_existing_profile_data(db, user_id)
+    return build_public_profile_response(data)
+
+
+@internal_profile_router.get("/{user_id}/billing", response_model=InternalBillingProfileResponse)
+async def get_internal_profile_billing(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
+) -> InternalBillingProfileResponse:
+    """Internal endpoint returning coach billing/payout details, protected by X-Internal-Secret."""
+    expected_secret = (settings.INTERNAL_GATEWAY_SECRET or os.getenv("INTERNAL_GATEWAY_SECRET") or "").strip()
+    if not expected_secret or x_internal_secret != expected_secret:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    data = await get_existing_profile_data(db, user_id)
+    return build_internal_billing_response(data)
 
 
 @router.patch("/{user_id}/coaching")
@@ -394,8 +450,13 @@ async def update_coaching_rating(
     user_id: str,
     payload: CoachingRatingUpdate,
     db: AsyncSession = Depends(get_db),
+    x_internal_secret: str | None = Header(default=None, alias="X-Internal-Secret"),
 ) -> dict[str, str]:
-    """Update coaching rating aggregates (called internally by CRM service)."""
+    """Update coaching rating aggregates (called internally by CRM service; protected by X-Internal-Secret)."""
+    expected_secret = (settings.INTERNAL_GATEWAY_SECRET or os.getenv("INTERNAL_GATEWAY_SECRET") or "").strip()
+    if not expected_secret or x_internal_secret != expected_secret:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+
     coaching = await ensure_coaching_profile(db, user_id)
 
     if payload.average_rating is not None:

@@ -10,7 +10,12 @@ from ..schemas import (
     CoachingEligibilityResponse,
     CoachingProfileResponse,
     CoachingRatePlan,
+    InternalBillingCoachingResponse,
+    InternalBillingProfileResponse,
     ProfileResponse,
+    PublicCoachingProfileResponse,
+    PublicProfileResponse,
+    PublicSettingsProjection,
     SettingsResponse,
 )
 
@@ -108,11 +113,109 @@ def build_profile_response(data: ProfileData) -> ProfileResponse:
             locale=data.settings.locale,
             timezone=data.settings.timezone,
             notifications_enabled=data.settings.notifications_enabled,
+            training_data_public=bool(
+                True
+                if getattr(data.settings, "training_data_public", None) is None
+                else data.settings.training_data_public
+            ),
             created_at=data.settings.created_at,
             updated_at=data.settings.updated_at,
         ),
         coaching=build_coaching_response(data.coaching),
         coaching_eligibility=data.coaching_eligibility,
+    )
+
+
+def normalize_tags(values: list[str]) -> list[str]:
+    """Trim, lowercase, and deduplicate tag lists while preserving order."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in values:
+        item = (raw or "").strip().lower()
+        if item and item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    return normalized
+
+
+async def get_existing_profile_data(db: AsyncSession, user_id: str) -> ProfileData:
+    """Read an existing user profile without auto-creating missing rows."""
+    if not user_id or user_id.startswith("deleted:"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User profile not found")
+
+    profile = await _fetch_profile(db, user_id)
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User profile not found")
+    if getattr(profile, "deleted_at", None) is not None:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Account deleted")
+
+    settings = await _fetch_settings(db, user_id)
+    if settings is None:
+        settings = UserSettings(user_id=user_id, training_data_public=True)
+    coaching = await _fetch_coaching_profile(db, user_id)
+    return ProfileData(profile=profile, settings=settings, coaching=coaching)
+
+
+def build_public_coaching_response(
+    entity: UserCoachingProfile | None,
+) -> PublicCoachingProfileResponse | None:
+    if entity is None:
+        return None
+    rate_plan = None
+    if entity.rate_amount_minor is not None:
+        rate_plan = CoachingRatePlan(amount_minor=entity.rate_amount_minor)
+    return PublicCoachingProfileResponse(
+        enabled=bool(entity.enabled),
+        tagline=entity.tagline,
+        description=entity.description,
+        specializations=list(entity.specializations or []),
+        languages=list(entity.languages or []),
+        rate_plan=rate_plan,
+        rate_currency="USD",
+        billing_ready=bool(entity.stripe_connect_account_id),
+        average_rating=entity.average_rating,
+        review_count=int(entity.review_count or 0),
+        created_at=entity.created_at,
+        updated_at=entity.updated_at,
+    )
+
+
+def build_public_profile_response(data: ProfileData) -> PublicProfileResponse:
+    """Convert ProfileData into a public projection without private fields or payout IDs."""
+    training_public = bool(
+        True if getattr(data.settings, "training_data_public", None) is None else data.settings.training_data_public
+    )
+    return PublicProfileResponse(
+        user_id=data.profile.user_id,
+        display_name=data.profile.display_name,
+        bio=data.profile.bio,
+        photo_url=data.profile.photo_url,
+        is_public=data.profile.is_public,
+        last_active_at=data.profile.last_active_at,
+        created_at=data.profile.created_at,
+        settings=PublicSettingsProjection(training_data_public=training_public),
+        coaching=build_public_coaching_response(data.coaching),
+    )
+
+
+def build_internal_billing_response(data: ProfileData) -> InternalBillingProfileResponse:
+    coaching = None
+    if data.coaching is not None:
+        rate_plan = (
+            CoachingRatePlan(amount_minor=data.coaching.rate_amount_minor)
+            if data.coaching.rate_amount_minor is not None
+            else None
+        )
+        coaching = InternalBillingCoachingResponse(
+            enabled=bool(data.coaching.enabled),
+            rate_plan=rate_plan,
+            rate_currency="USD",
+            stripe_connect_account_id=data.coaching.stripe_connect_account_id,
+        )
+    return InternalBillingProfileResponse(
+        user_id=data.profile.user_id,
+        is_public=bool(data.profile.is_public),
+        coaching=coaching,
     )
 
 
@@ -134,6 +237,10 @@ def build_coaching_response(
         specializations=list(entity.specializations or []),
         languages=list(entity.languages or []),
         rate_plan=rate_plan,
+        rate_currency="USD",
+        billing_ready=bool(entity.stripe_connect_account_id),
+        average_rating=entity.average_rating,
+        review_count=int(entity.review_count or 0),
         stripe_connect_account_id=entity.stripe_connect_account_id,
         created_at=entity.created_at,
         updated_at=entity.updated_at,

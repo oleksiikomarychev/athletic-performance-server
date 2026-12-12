@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("CRM_DATABASE_URL", "postgresql+asyncpg://postgres:test@127.0.0.1:5432/crm_unit_test")
 
 import pytest
 from crm_service import schemas
 from crm_service.config import Settings, get_settings, settings
+from crm_service.database import resolve_database_url
 from crm_service.dependencies import get_current_user_id, get_db
 from crm_service.main import app
 from crm_service.schemas.coach_planning import EffortType, ExerciseSet
@@ -39,12 +43,28 @@ def test_settings_initialization():
 # --- 2. Schemas & Enums Tests ---
 
 
+def test_resolve_database_url_rejects_missing_and_sqlite():
+    """CRM database configuration must require PostgreSQL and reject SQLite fallback."""
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        resolve_database_url("")
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        resolve_database_url(None)
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        resolve_database_url("sqlite+aiosqlite:///:memory:")
+    resolved = resolve_database_url("postgresql://user:pass@db:5432/crm")
+    assert resolved.startswith("postgresql+asyncpg://")
+
+
 def test_enums_and_schemas_validations():
     """Verify enum values and validation logic in schemas."""
     assert CoachAthleteStatus.pending == "pending"
+    assert CoachAthleteStatus.accepted == "accepted"
     assert CoachAthleteStatus.active == "active"
-    assert CoachAthleteStatus.paused == "paused"
+    assert CoachAthleteStatus.declined == "declined"
+    assert CoachAthleteStatus.cancelled == "cancelled"
+    assert CoachAthleteStatus.expired == "expired"
     assert CoachAthleteStatus.ended == "ended"
+    assert not hasattr(CoachAthleteStatus, "paused")
 
     assert EffortType.RPE == "RPE"
     assert EffortType.RIR == "RIR"
@@ -227,6 +247,16 @@ async def test_create_link_same_user_raises():
         await relationships_service.create_link(mock_db, coach_id="user1", payload=payload)
     assert exc_info.value.status_code == 400
     assert "Coach and athlete must be different users" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_create_link_unilateral_by_coach_forbidden():
+    """Coach cannot unilaterally add an athlete."""
+    mock_db = AsyncMock()
+    payload = schemas.CoachAthleteLinkCreate(athlete_id="athlete-1")
+    with pytest.raises(HTTPException) as exc_info:
+        await relationships_service.create_link(mock_db, coach_id="coach-1", payload=payload)
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.asyncio

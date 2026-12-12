@@ -15,6 +15,9 @@ from ..schemas.analytics import (
     CoachAthletesAnalyticsResponse,
     CoachSummaryAnalyticsResponse,
 )
+from .coach_planning_service import ensure_active_entitled_link
+from .entitlement_service import has_active_entitlement_for_link
+from .relationships_service import expire_stale_links
 
 
 async def _fetch_sessions_for_athlete(athlete_id: str, weeks: int) -> list[dict]:
@@ -233,10 +236,23 @@ async def get_coach_athletes_analytics(
     limit: int,
     offset: int,
 ) -> CoachAthletesAnalyticsResponse:
-    stmt = select(CoachAthleteLink).where(CoachAthleteLink.coach_id == coach_id)
-    stmt = stmt.offset(offset).limit(limit)
+    await expire_stale_links(db, coach_id=coach_id)
+    stmt = (
+        select(CoachAthleteLink)
+        .where(
+            CoachAthleteLink.coach_id == coach_id,
+            CoachAthleteLink.status == "active",
+        )
+        .order_by(CoachAthleteLink.created_at.desc(), CoachAthleteLink.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
     res = await db.execute(stmt)
-    links: list[CoachAthleteLink] = list(res.scalars().all())
+    candidate_links: list[CoachAthleteLink] = list(res.scalars().all())
+    links: list[CoachAthleteLink] = []
+    for link in candidate_links:
+        if await has_active_entitlement_for_link(db, link.id):
+            links.append(link)
 
     generated_at = datetime.utcnow()
     summaries: list[AthleteTrainingSummary] = []
@@ -410,20 +426,7 @@ async def get_athlete_detailed_analytics(
     inactive_after_days: int,
 ) -> AthleteDetailedAnalyticsResponse:
     if current_user_id != athlete_id:
-        stmt = select(CoachAthleteLink).where(
-            CoachAthleteLink.coach_id == current_user_id,
-            CoachAthleteLink.athlete_id == athlete_id,
-            CoachAthleteLink.status == "active",
-        )
-        res = await db.execute(stmt)
-        link = res.scalar_one_or_none()
-        if not link:
-            from fastapi import HTTPException, status
-
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not allowed to view athlete analytics",
-            )
+        await ensure_active_entitled_link(db, coach_id=current_user_id, athlete_id=athlete_id)
 
     generated_at = datetime.utcnow()
 

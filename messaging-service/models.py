@@ -6,7 +6,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from database import Base
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import relationship
 
@@ -20,6 +20,7 @@ class Channel(Base):
     type = Column(String(20), nullable=False, index=True)
     name = Column(String(255), nullable=True)  # NULL for direct channels
     app_id = Column(String(50), nullable=True, index=True)
+    direct_pair_key = Column(String(128), nullable=True)
     context_resource = Column(JSONB, nullable=True)
     channel_metadata = Column("metadata", JSONB, default=dict, nullable=False)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
@@ -33,6 +34,12 @@ class Channel(Base):
     __table_args__ = (
         CheckConstraint("type IN ('direct', 'group')", name="channels_type_check"),
         Index("idx_channels_type", "type"),
+        Index(
+            "uq_channels_direct_pair_key",
+            "direct_pair_key",
+            unique=True,
+            postgresql_where=text("type = 'direct' AND direct_pair_key IS NOT NULL"),
+        ),
     )
 
     def __repr__(self) -> str:
