@@ -16,6 +16,7 @@ from google import genai
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..config import Settings
+from ..observability import observe_span
 from ..prompts import (
     build_headers_prompt,
     build_outline_prompt,
@@ -82,50 +83,56 @@ def _load_rpe_table() -> dict[str, dict[str, int]]:
     logger = structlog.get_logger(__name__)
     base_url = (os.getenv("RPE_SERVICE_URL") or "http://rpe-service:8001").rstrip("/")
     url = f"{base_url}/rpe/table"
-    try:
+    with observe_span("fetch-rpe-table", as_type="retriever", input={"url": url}) as span:
         try:
-            import httpx
-        except Exception as exc:  # pragma: no cover
-            logger.warning("httpx not available for RPE HTTP load: %s", exc)
-        else:
-            headers = {"X-User-Id": os.getenv("RPE_TABLE_USER_ID", "system")}
-            with httpx.Client(timeout=3.0, follow_redirects=True) as client:
-                resp = client.get(url, headers=headers)
-                resp.raise_for_status()
-                raw_data = resp.json()
-
-            if not isinstance(raw_data, dict):
-                logger.warning(
-                    "RPE table URL %s returned non-dict payload of type %s",
-                    url,
-                    type(raw_data).__name__,
-                )
+            try:
+                import httpx
+            except Exception as exc:  # pragma: no cover
+                logger.warning("httpx not available for RPE HTTP load: %s", exc)
             else:
-                table_http: dict[str, dict[str, int]] = {}
-                for intensity_key, mapping in raw_data.items():
-                    if not isinstance(mapping, dict):
-                        continue
-                    normalized_intensity = (
-                        str(int(round(intensity_key))) if isinstance(intensity_key, int | float) else str(intensity_key)
-                    )
-                    normalized_mapping: dict[str, int] = {}
-                    for effort_key, reps_value in mapping.items():
-                        if not isinstance(reps_value, int | float):
-                            continue
-                        normalized_effort = (
-                            str(int(round(effort_key))) if isinstance(effort_key, int | float) else str(effort_key)
-                        )
-                        normalized_mapping[normalized_effort] = int(round(reps_value))
-                    if normalized_mapping:
-                        table_http[normalized_intensity] = normalized_mapping
-                if table_http:
-                    logger.info("Loaded RPE table from %s with %d intensity rows", url, len(table_http))
-                    return table_http
-    except Exception as exc:  # pragma: no cover - best effort logging
-        logger.warning("Failed to load RPE table from %s: %s", url, exc)
+                headers = {"X-User-Id": os.getenv("RPE_TABLE_USER_ID", "system")}
+                with httpx.Client(timeout=3.0, follow_redirects=True) as client:
+                    resp = client.get(url, headers=headers)
+                    resp.raise_for_status()
+                    raw_data = resp.json()
 
-    logger.warning("RPE table not found; falling back to static guidance")
-    return {}
+                if not isinstance(raw_data, dict):
+                    logger.warning(
+                        "RPE table URL %s returned non-dict payload of type %s",
+                        url,
+                        type(raw_data).__name__,
+                    )
+                else:
+                    table_http: dict[str, dict[str, int]] = {}
+                    for intensity_key, mapping in raw_data.items():
+                        if not isinstance(mapping, dict):
+                            continue
+                        normalized_intensity = (
+                            str(int(round(intensity_key)))
+                            if isinstance(intensity_key, int | float)
+                            else str(intensity_key)
+                        )
+                        normalized_mapping: dict[str, int] = {}
+                        for effort_key, reps_value in mapping.items():
+                            if not isinstance(reps_value, int | float):
+                                continue
+                            normalized_effort = (
+                                str(int(round(effort_key))) if isinstance(effort_key, int | float) else str(effort_key)
+                            )
+                            normalized_mapping[normalized_effort] = int(round(reps_value))
+                        if normalized_mapping:
+                            table_http[normalized_intensity] = normalized_mapping
+                    if table_http:
+                        logger.info("Loaded RPE table from %s with %d intensity rows", url, len(table_http))
+                        span.update(output={"rows": len(table_http)})
+                        return table_http
+        except Exception as exc:  # pragma: no cover - best effort logging
+            span.update(level="WARNING", status_message=str(exc)[:300])
+            logger.warning("Failed to load RPE table from %s: %s", url, exc)
+
+        logger.warning("RPE table not found; falling back to static guidance")
+        span.update(output={"rows": 0})
+        return {}
 
 
 def _format_rpe_summary(table: dict[str, dict[str, int]]) -> str:
@@ -240,6 +247,8 @@ async def _acquire_genai_rate_limit(model_name: str) -> None:
     if _GENAI_RATE_LIMIT_PER_MINUTE <= 0:
         return
 
+    wait_started = time.monotonic()
+    waited = False
     while True:
         async with _GENAI_RATE_LIMIT_LOCK:
             history = _GENAI_RATE_LIMIT_HISTORY[model_name]
@@ -251,11 +260,20 @@ async def _acquire_genai_rate_limit(model_name: str) -> None:
 
             if len(history) < _GENAI_RATE_LIMIT_PER_MINUTE:
                 history.append(now)
+                if waited:
+                    wait_ms = int(round((time.monotonic() - wait_started) * 1000))
+                    with observe_span(
+                        "genai-rate-limit-wait",
+                        as_type="span",
+                        metadata={"model": model_name, "wait_ms": wait_ms},
+                    ) as wait_span:
+                        wait_span.update(output={"wait_ms": wait_ms})
                 return
 
             oldest = history[0]
             wait_seconds = _GENAI_RATE_LIMIT_WINDOW_SECONDS - (now - oldest)
 
+        waited = True
         await asyncio.sleep(max(wait_seconds, 0.05))
 
 
@@ -706,66 +724,66 @@ def _is_staged_headers_enabled() -> bool:
 
 
 async def _get_available_exercises(settings: Settings, user_data: UserDataInput | None = None) -> list[dict[str, Any]]:
-    now = time.time()
-    async with _EXERCISES_CACHE_LOCK:
-        cached = _EXERCISES_CACHE.get("data")
-        expires_at = _EXERCISES_CACHE.get("expires_at", 0.0)
-        if cached is not None and expires_at > now:
-            return cached  # type: ignore[return-value]
+    with observe_span(
+        "fetch-available-exercises",
+        as_type="retriever",
+        input={"equipment": (user_data.available_equipment if user_data else None)},
+    ) as span:
+        now = time.time()
+        async with _EXERCISES_CACHE_LOCK:
+            cached = _EXERCISES_CACHE.get("data")
+            expires_at = _EXERCISES_CACHE.get("expires_at", 0.0)
+            if cached is not None and expires_at > now:
+                span.update(output={"count": len(cached), "cache_hit": True})
+                return cached  # type: ignore[return-value]
 
-    base_url = settings.exercises_service_url.rstrip('/')
-    logger = logging.getLogger(__name__)
+        base_url = settings.exercises_service_url.rstrip("/")
+        logger = logging.getLogger(__name__)
+        url = f"{base_url}/exercises/definitions?limit=500"
 
-    try:
-        import httpx
+        try:
+            import httpx
 
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            # Try to fetch filtered exercises if user data available
-            if user_data and user_data.available_equipment:
-                # Build equipment filter query
-                equipment_params = []
-                for equipment in user_data.available_equipment[:5]:  # Limit to 5 equipment types
-                    equipment_params.append(f"equipment={equipment}")
-                
-                if equipment_params:
-                    url = f"{base_url}/exercises/definitions?limit=200&{'&'.join(equipment_params)}"
-                else:
-                    url = f"{base_url}/exercises/definitions?limit=200"
-            else:
-                # Fallback to all exercises with reasonable limit
-                url = f"{base_url}/exercises/definitions?limit=500"
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                if user_data and user_data.available_equipment:
+                    equipment_params = [f"equipment={equipment}" for equipment in user_data.available_equipment[:5]]
+                    if equipment_params:
+                        url = f"{base_url}/exercises/definitions?limit=200&{'&'.join(equipment_params)}"
+                    else:
+                        url = f"{base_url}/exercises/definitions?limit=200"
 
-            resp = await client.get(url)
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as exc:
-        logger.error(
-            "available_exercises_fetch_failed",
-            url=url,
-            error=str(exc),
+                resp = await client.get(url)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            logger.error(
+                "available_exercises_fetch_failed",
+                url=url,
+                error=str(exc),
+            )
+            raise RuntimeError("Failed to fetch available exercises") from exc
+
+        if not isinstance(data, list):
+            logger.error(
+                "available_exercises_unexpected_payload",
+                url=url,
+                payload_type=type(data).__name__,
+            )
+            raise RuntimeError("Exercises service returned unexpected payload type")
+
+        sanitized: list[dict[str, Any]] = [item for item in data if isinstance(item, dict)]
+
+        async with _EXERCISES_CACHE_LOCK:
+            _EXERCISES_CACHE["data"] = sanitized
+            _EXERCISES_CACHE["expires_at"] = time.time() + _EXERCISES_CACHE_TTL_SECONDS
+
+        logger.debug(
+            "available_exercises_fetched",
+            count=len(sanitized),
+            ttl_seconds=_EXERCISES_CACHE_TTL_SECONDS,
         )
-        raise RuntimeError("Failed to fetch available exercises") from exc
-
-    if not isinstance(data, list):
-        logger.error(
-            "available_exercises_unexpected_payload",
-            url=url,
-            payload_type=type(data).__name__,
-        )
-        raise RuntimeError("Exercises service returned unexpected payload type")
-
-    sanitized: list[dict[str, Any]] = [item for item in data if isinstance(item, dict)]
-
-    async with _EXERCISES_CACHE_LOCK:
-        _EXERCISES_CACHE["data"] = sanitized
-        _EXERCISES_CACHE["expires_at"] = time.time() + _EXERCISES_CACHE_TTL_SECONDS
-
-    logger.debug(
-        "available_exercises_fetched",
-        count=len(sanitized),
-        ttl_seconds=_EXERCISES_CACHE_TTL_SECONDS,
-    )
-    return sanitized
+        span.update(output={"count": len(sanitized), "cache_hit": False})
+        return sanitized
 
 
 class LLMPlanSet(BaseModel):
@@ -1513,79 +1531,113 @@ async def _generate_staged_plan(
     logger = logging.getLogger(__name__)
     logger.info("Starting staged plan generation")
 
-    outline = await _generate_outline_staged(user_data, available_exercises)
-    logger.info(f"Outline generated: {outline.name}, {len(outline.mesocycles)} mesocycles")
+    with observe_span(
+        "staged-plan-generation",
+        as_type="agent",
+        input=user_data.model_dump(mode="json"),
+        metadata={"available_exercises_count": len(available_exercises)},
+    ) as staged_span:
+        with observe_span("stage-outline", as_type="chain") as outline_span:
+            outline = await _generate_outline_staged(user_data, available_exercises)
+            outline_span.update(output={"name": outline.name, "mesocycles": len(outline.mesocycles)})
+        logger.info(f"Outline generated: {outline.name}, {len(outline.mesocycles)} mesocycles")
 
-    skeleton = _build_staged_skeleton(outline)
-    logger.info(
-        f"Skeleton built: {len(skeleton.workouts)} workouts, "
-        f"{len(skeleton.microcycles)} microcycles, {len(skeleton.mesocycles)} mesocycles"
-    )
+        with observe_span("stage-skeleton", as_type="chain") as skel_span:
+            skeleton = _build_staged_skeleton(outline)
+            skel_span.update(
+                output={
+                    "workouts": len(skeleton.workouts),
+                    "microcycles": len(skeleton.microcycles),
+                    "mesocycles": len(skeleton.mesocycles),
+                }
+            )
+        logger.info(
+            f"Skeleton built: {len(skeleton.workouts)} workouts, "
+            f"{len(skeleton.microcycles)} microcycles, {len(skeleton.mesocycles)} mesocycles"
+        )
 
-    headers = await _generate_headers_staged(user_data, skeleton, available_exercises)
-    logger.info(f"Headers generated: {len(headers)} workout headers")
+        with observe_span("stage-headers", as_type="chain") as headers_span:
+            headers = await _generate_headers_staged(user_data, skeleton, available_exercises)
+            headers_span.update(output={"headers": len(headers)})
+        logger.info(f"Headers generated: {len(headers)} workout headers")
 
-    plan_exercises = _map_headers_into_plan(skeleton, headers)
+        plan_exercises = _map_headers_into_plan(skeleton, headers)
 
-    sets_batch = await _generate_sets_staged(user_data, skeleton, plan_exercises, available_exercises)
-    logger.info(f"Sets generated: {len(sets_batch)} workout sets")
+        with observe_span("stage-sets", as_type="chain", metadata={"exercises": len(plan_exercises)}) as sets_span:
+            sets_batch = await _generate_sets_staged(user_data, skeleton, plan_exercises, available_exercises)
+            sets_span.update(output={"workouts_with_sets": len(sets_batch)})
+        logger.info(f"Sets generated: {len(sets_batch)} workout sets")
 
-    plan_sets = _map_sets_into_plan(skeleton, plan_exercises, sets_batch)
+        plan_sets = _map_sets_into_plan(skeleton, plan_exercises, sets_batch)
 
-    plan = TrainingPlan(
-        calendar_plan=skeleton.calendar_plan,
-        mesocycles=skeleton.mesocycles,
-        microcycles=skeleton.microcycles,
-        workouts=skeleton.workouts,
-        exercises=plan_exercises,
-        sets=plan_sets,
-    )
+        plan = TrainingPlan(
+            calendar_plan=skeleton.calendar_plan,
+            mesocycles=skeleton.mesocycles,
+            microcycles=skeleton.microcycles,
+            workouts=skeleton.workouts,
+            exercises=plan_exercises,
+            sets=plan_sets,
+        )
 
-    allowed_map = _allowed_exercise_ids(available_exercises)
-    auto_fix_logs: list[str] = []
+        allowed_map = _allowed_exercise_ids(available_exercises)
+        auto_fix_logs: list[str] = []
 
-    vol_by_micro, per_workout_stats = _compute_plan_metrics(plan, allowed_map)
-    violations, minor_adjust = _validate_against_guidelines(skeleton, plan, vol_by_micro, per_workout_stats)
+        with observe_span("stage-reconcile", as_type="guardrail") as reconcile_span:
+            vol_by_micro, per_workout_stats = _compute_plan_metrics(plan, allowed_map)
+            violations, minor_adjust = _validate_against_guidelines(skeleton, plan, vol_by_micro, per_workout_stats)
 
-    if minor_adjust:
-        plan, fix_logs = _apply_minor_adjustments(plan, minor_adjust)
-        auto_fix_logs.extend(fix_logs)
-        auto_fix_logs = list(dict.fromkeys(auto_fix_logs))
-        vol_by_micro, per_workout_stats = _compute_plan_metrics(plan, allowed_map)
-        post_violations, _ = _validate_against_guidelines(skeleton, plan, vol_by_micro, per_workout_stats)
-        violations = list(dict.fromkeys(post_violations))
+            if minor_adjust:
+                plan, fix_logs = _apply_minor_adjustments(plan, minor_adjust)
+                auto_fix_logs.extend(fix_logs)
+                auto_fix_logs = list(dict.fromkeys(auto_fix_logs))
+                vol_by_micro, per_workout_stats = _compute_plan_metrics(plan, allowed_map)
+                post_violations, _ = _validate_against_guidelines(skeleton, plan, vol_by_micro, per_workout_stats)
+                violations = list(dict.fromkeys(post_violations))
 
-    if violations:
-        raise ValueError("Staged reconciliation failed: " + "; ".join(violations))
+            reconcile_span.update(output={"violations": violations, "auto_fixes": len(auto_fix_logs)})
+            if violations:
+                raise ValueError("Staged reconciliation failed: " + "; ".join(violations))
 
-    diagnostics = StagedDiagnostics(
-        volume_by_pattern_per_micro=vol_by_micro,
-        per_workout_stats=per_workout_stats,
-        violations=violations,
-        auto_fixes=auto_fix_logs,
-        raw_llm=None,
-    )
+        diagnostics = StagedDiagnostics(
+            volume_by_pattern_per_micro=vol_by_micro,
+            per_workout_stats=per_workout_stats,
+            violations=violations,
+            auto_fixes=auto_fix_logs,
+            raw_llm=None,
+        )
 
-    summary, rationale = await _generate_summary_and_rationale_staged(
-        user_data=user_data,
-        plan=plan,
-        skeleton=skeleton,
-        diagnostics=diagnostics,
-        available_exercises=available_exercises,
-    )
+        with observe_span("stage-summary-rationale", as_type="chain") as summary_span:
+            summary, rationale = await _generate_summary_and_rationale_staged(
+                user_data=user_data,
+                plan=plan,
+                skeleton=skeleton,
+                diagnostics=diagnostics,
+                available_exercises=available_exercises,
+            )
+            summary_span.update(output={"has_summary": bool(summary), "has_rationale": bool(rationale)})
 
-    diagnostics.plan_summary = summary
-    diagnostics.plan_rationale = rationale
+        diagnostics.plan_summary = summary
+        diagnostics.plan_rationale = rationale
 
-    logger.info(
-        "Staged plan generation complete | violations=%d auto_fixes=%d summary=%s rationale=%s",
-        len(violations),
-        len(auto_fix_logs),
-        "present" if summary else "missing",
-        "present" if rationale else "missing",
-    )
+        staged_span.update(
+            output={
+                "plan_name": plan.calendar_plan.name,
+                "workouts": len(plan.workouts),
+                "exercises": len(plan.exercises),
+                "sets": len(plan.sets),
+                "auto_fixes": len(auto_fix_logs),
+            }
+        )
 
-    return plan, diagnostics
+        logger.info(
+            "Staged plan generation complete | violations=%d auto_fixes=%d summary=%s rationale=%s",
+            len(violations),
+            len(auto_fix_logs),
+            "present" if summary else "missing",
+            "present" if rationale else "missing",
+        )
+
+        return plan, diagnostics
 
 
 class _MicrocycleRaw(BaseModel):

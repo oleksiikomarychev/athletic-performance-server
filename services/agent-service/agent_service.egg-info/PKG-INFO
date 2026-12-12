@@ -7,6 +7,7 @@ Requires-Dist: fastapi==0.112.0
 Requires-Dist: uvicorn[standard]==0.30.0
 Requires-Dist: httpx==0.28.1
 Requires-Dist: pydantic==2.10.0
+Requires-Dist: pydantic-settings>=2.0.0
 Requires-Dist: sqlalchemy==2.0.29
 Requires-Dist: langchain==0.3.0
 Requires-Dist: langchain-community==0.3.0
@@ -18,7 +19,7 @@ Requires-Dist: langchain-google-genai
 Requires-Dist: google-genai==1.42.0
 Requires-Dist: json5==0.9.25
 Requires-Dist: huggingface_hub==0.25.0
-Requires-Dist: pillow==10.0.0
+Requires-Dist: pillow==13.0.0
 Requires-Dist: google-auth<3.0.0,>=2.36.0
 Requires-Dist: structlog<25.0.0,>=24.0.0
 Requires-Dist: asgi-correlation-id==4.3.1
@@ -28,3 +29,5 @@ Requires-Dist: sentry-sdk[fastapi]==2.0.0
 Requires-Dist: celery[redis]==5.4.0
 Requires-Dist: redis==5.0.0
 Requires-Dist: backend-common
+Requires-Dist: uvloop==0.21.0
+Requires-Dist: langfuse<5.0.0,>=4.0.0

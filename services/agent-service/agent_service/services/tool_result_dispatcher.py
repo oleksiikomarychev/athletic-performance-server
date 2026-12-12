@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from ..observability import record_turn_output
 from ..prompts.analytics_summary import (
     build_analyze_coach_athletes_portfolio_prompt,
     build_analyze_completed_workouts_prompt,
@@ -9,6 +10,19 @@ from ..prompts.analytics_summary import (
     build_analyze_user_max_prompt,
 )
 from .simple_chat import simple_chat_generator
+
+
+async def _send_assistant_message(websocket: WebSocket, session_id: str, content: str | None) -> None:
+    if content:
+        record_turn_output(content)
+    await websocket.send_json(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": content,
+            "session_id": session_id,
+        }
+    )
 
 
 class ToolResultDispatcher:
@@ -27,13 +41,8 @@ class ToolResultDispatcher:
 
         if tool_name == "recommend_calendar_plans":
             if isinstance(tool_res, dict) and tool_res.get("error"):
-                await websocket.send_json(
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": f"Не удалось подобрать план: {tool_res.get('error')}",
-                        "session_id": session_id,
-                    }
+                await _send_assistant_message(
+                    websocket, session_id, f"Не удалось подобрать план: {tool_res.get('error')}"
                 )
                 return chat_state, True
 
@@ -48,14 +57,7 @@ class ToolResultDispatcher:
                 )
                 if isinstance(tool_res, dict) and tool_res.get("message"):
                     msg = str(tool_res.get("message"))
-                await websocket.send_json(
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": msg,
-                        "session_id": session_id,
-                    }
-                )
+                await _send_assistant_message(websocket, session_id, msg)
                 return chat_state, True
 
             lines: list[str] = ["Подходящие планы из списка на экране:"]
@@ -94,14 +96,7 @@ class ToolResultDispatcher:
 
             lines.append("\nХочешь, чтобы я выбрал 1 лучший вариант или составил shortlist из 2-3?")
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": "\n".join(lines),
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, "\n".join(lines))
 
             return chat_state, True
 
@@ -116,14 +111,7 @@ class ToolResultDispatcher:
             if workouts_shifted is not None and days is not None:
                 msg = f"Shifted {workouts_shifted} workouts by {days} day(s)."
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": msg,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, msg)
 
             await websocket.send_json(
                 {
@@ -161,14 +149,7 @@ class ToolResultDispatcher:
                     f"{sets_matched} sets would be updated if you apply these changes."
                 )
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": msg,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, msg)
 
             await websocket.send_json(
                 {
@@ -189,14 +170,7 @@ class ToolResultDispatcher:
             error_msg = tool_res.get("error")
             if error_msg:
                 msg = f"Не удалось проанализировать план: {error_msg}"
-                await websocket.send_json(
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": msg,
-                        "session_id": session_id,
-                    }
-                )
+                await _send_assistant_message(websocket, session_id, msg)
             else:
                 summary_text = tool_res.get("summary", "")
                 recs = tool_res.get("recommendations", [])
@@ -214,14 +188,7 @@ class ToolResultDispatcher:
                         "Попробуй переформулировать запрос или уточнить, что именно нужно."
                     )
 
-                await websocket.send_json(
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": "\n".join(msg_parts),
-                        "session_id": session_id,
-                    }
-                )
+                await _send_assistant_message(websocket, session_id, "\n".join(msg_parts))
 
             return chat_state, True
 
@@ -236,14 +203,7 @@ class ToolResultDispatcher:
             chat_state = chat_res.get("state")
             reply = chat_res.get("reply")
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": reply,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, reply)
 
             return chat_state, True
 
@@ -254,14 +214,7 @@ class ToolResultDispatcher:
                 m_name = tool_res.get("details", {}).get("name", "Macro")
                 msg = f"✅ Successfully created macro: **{m_name}**. It is now active for your plan."
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": msg,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, msg)
 
             return chat_state, True
 
@@ -276,14 +229,7 @@ class ToolResultDispatcher:
             chat_state = chat_res.get("state")
             reply = chat_res.get("reply")
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": reply,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, reply)
 
             return chat_state, True
 
@@ -298,14 +244,7 @@ class ToolResultDispatcher:
             chat_state = chat_res.get("state")
             reply = chat_res.get("reply")
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": reply,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, reply)
 
             return chat_state, True
 
@@ -320,24 +259,10 @@ class ToolResultDispatcher:
             chat_state = chat_res.get("state")
             reply = chat_res.get("reply")
 
-            await websocket.send_json(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": reply,
-                    "session_id": session_id,
-                }
-            )
+            await _send_assistant_message(websocket, session_id, reply)
 
             return chat_state, True
 
-        await websocket.send_json(
-            {
-                "type": "message",
-                "role": "assistant",
-                "content": "Action completed.",
-                "session_id": session_id,
-            }
-        )
+        await _send_assistant_message(websocket, session_id, "Action completed.")
 
         return chat_state, True

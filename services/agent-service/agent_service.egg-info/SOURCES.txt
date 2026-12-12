@@ -2,6 +2,7 @@ pyproject.toml
 ./agent_service/__init__.py
 ./agent_service/celery_app.py
 ./agent_service/config.py
+./agent_service/database.py
 ./agent_service/dependencies.py
 ./agent_service/logging_config.py
 ./agent_service/main.py
@@ -26,3 +27,4 @@ agent_service/schemas/user_data.py
 agent_service/services/conversation_graph.py
 agent_service/services/plan_generation.py
 agent_service/services/plans_service.py
+tests/test_agent_service.py

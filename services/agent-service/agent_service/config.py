@@ -61,6 +61,15 @@ class Settings(BaseSettings):
     SERVICE_PORT: int = int(os.getenv("PORT", os.getenv("AGENT_SERVICE_PORT", "8006")))
     APP_ENV: str = os.getenv("APP_ENV", "development")
 
+    LANGFUSE_ENABLED: bool | None = None
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_BASE_URL: str = "http://langfuse-web:3000"
+    LANGFUSE_SAMPLE_RATE: float = 1.0
+    LANGFUSE_MASK_IO: bool = False
+    LANGFUSE_USER_ID_HASH_SECRET: str = ""
+    LANGFUSE_FLUSH_TIMEOUT_SECONDS: float = 2.0
+
     # Property accessors for backwards compatibility
     @property
     def llm_provider(self) -> str:
@@ -141,6 +150,22 @@ class Settings(BaseSettings):
     @property
     def hf_token(self) -> str | None:
         return self.HF_TOKEN
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        if self.LANGFUSE_ENABLED is not None:
+            return bool(self.LANGFUSE_ENABLED)
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return False
+        return bool(self.LANGFUSE_PUBLIC_KEY and self.LANGFUSE_SECRET_KEY)
+
+    @property
+    def langfuse_sample_rate(self) -> float:
+        return min(1.0, max(0.0, float(self.LANGFUSE_SAMPLE_RATE)))
+
+    @property
+    def langfuse_flush_timeout_seconds(self) -> float:
+        return max(0.1, float(self.LANGFUSE_FLUSH_TIMEOUT_SECONDS))
 
 
 settings = Settings()

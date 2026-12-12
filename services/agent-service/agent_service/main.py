@@ -12,6 +12,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 
 from .config import settings
 from .logging_config import configure_logging
+from .observability import observe_span, propagate_trace_attributes
 from .routers import avatars, plan_mass_edit, training_plans
 from .routers.internal_purge import router as internal_purge_router
 from .services.event_dispatcher import EventDispatcher
@@ -157,14 +158,28 @@ async def simple_chat_ws(websocket: WebSocket):
             msg_type = data.get("type")
             if msg_type == "message":
                 content = str(data.get("content", ""))
-                result = await simple_chat_generator(
-                    content,
-                    state=chat_state,
-                    user_id=user_id,
-                    system_prompt=system_prompt,
-                )
-                chat_state = result.get("state") if isinstance(result.get("state"), dict) else chat_state
-                reply = result.get("reply")
+                with observe_span(
+                    "ws-simple-chat-turn",
+                    as_type="span",
+                    input={"message": content},
+                    metadata={"has_system_prompt": bool(system_prompt)},
+                ) as root_obs:
+                    with propagate_trace_attributes(
+                        user_id=user_id,
+                        session_id=session_id,
+                        tags=["feature:simple_chat", f"env:{settings.APP_ENV}"],
+                        metadata={"transport": "ws_simple"},
+                        trace_name="ws-simple-chat-turn",
+                    ):
+                        result = await simple_chat_generator(
+                            content,
+                            state=chat_state,
+                            user_id=user_id,
+                            system_prompt=system_prompt,
+                        )
+                        chat_state = result.get("state") if isinstance(result.get("state"), dict) else chat_state
+                        reply = result.get("reply")
+                        root_obs.update(output={"reply": reply})
                 if reply:
                     await websocket.send_json(
                         {

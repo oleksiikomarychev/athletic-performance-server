@@ -38,14 +38,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(unknown, [])
 
     def test_known_plan_consumer_and_spec(self):
-        for p in (
-            "gateway/gateway_app/routes/plans.py",
-            "openspec/specs/plan-application/spec.md",
-            "tests/integration/test_plan_operation_pipeline.py",
-            "services/agent-service/agent_service/services/macros_manager.py",
+        for p, expected in (
+            ("gateway/gateway_app/routes/plans.py", ["plan-contracts"]),
+            ("openspec/specs/plan-application/spec.md", ["plan-contracts"]),
+            ("tests/integration/test_plan_operation_pipeline.py", ["plan-contracts"]),
+            ("services/agent-service/agent_service/services/macros_manager.py", ["agent", "plan-contracts"]),
         ):
             with self.subTest(p=p):
-                self.assertEqual(gate.select_checks({p}), (["plan-contracts"], []))
+                self.assertEqual(gate.select_checks({p}), (expected, []))
 
     def test_known_exercises_area_selects_exercises(self):
         for p in (
@@ -56,7 +56,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(gate.select_checks({p}), (["exercises"], []))
 
     def test_unknown_runtime_and_requirements_are_not_docs(self):
-        for p in ("services/agent-service/agent_service/main.py", "analytics/test.sql", "requirements.txt"):
+        for p in ("services/crm-service/crm_service/main.py", "analytics/test.sql", "requirements.txt"):
             with self.subTest(p=p):
                 self.assertEqual(gate.select_checks({p}), ([], [p]))
 
@@ -66,7 +66,7 @@ class SelectionTests(unittest.TestCase):
     def test_unknown_area_blocks_without_running_suite(self):
         with patch.object(gate.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "No safe check"):
-                gate.run_checks({"services/agent-service/agent_service/main.py"})
+                gate.run_checks({"services/crm-service/crm_service/main.py"})
             run.assert_not_called()
 
     def test_list_only_does_not_execute(self):

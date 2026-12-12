@@ -2,6 +2,7 @@ fastapi==0.112.0
 uvicorn[standard]==0.30.0
 httpx==0.28.1
 pydantic==2.10.0
+pydantic-settings>=2.0.0
 sqlalchemy==2.0.29
 langchain==0.3.0
 langchain-community==0.3.0
@@ -23,3 +24,5 @@ sentry-sdk[fastapi]==2.0.0
 celery[redis]==5.4.0
 redis==5.0.0
 backend-common
+uvloop==0.21.0
+langfuse<5.0.0,>=4.0.0
