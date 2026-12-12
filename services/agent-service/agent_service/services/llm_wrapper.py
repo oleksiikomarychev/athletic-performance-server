@@ -5,6 +5,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..config import settings
+from ..observability import build_langchain_config, observe_span
 from .langchain_runtime import get_chat_llm
 
 
@@ -38,10 +39,11 @@ async def generate_structured_output(
     max_output_tokens: int = 2048,
 ) -> dict[str, Any]:
     provider = (provider or settings.staged_llm_provider).lower()
+    chosen_model = model or settings.staged_llm_model
     llm = get_chat_llm(
         temperature=temperature,
         provider=provider,
-        model=model or settings.staged_llm_model,
+        model=chosen_model,
     )
 
     try:
@@ -63,45 +65,61 @@ async def generate_structured_output(
         HumanMessage(content=prompt),
     ]
 
-    try:
-        if provider == "gemini":
-            response = await llm.ainvoke(messages, max_output_tokens=max_output_tokens)
-        else:
-            response = await llm.ainvoke(messages, max_tokens=max_output_tokens)
-    except TypeError as exc:
-        msg = str(exc)
-        if (provider == "gemini" and "max_output_tokens" not in msg) or (provider != "gemini" and "max_tokens" not in msg):
+    with observe_span(
+        "structured-llm-call",
+        as_type="chain",
+        input={"prompt": prompt},
+        metadata={
+            "provider": provider,
+            "model": chosen_model,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+            "schema_required": response_schema.get("required") if isinstance(response_schema, dict) else None,
+        },
+    ) as span:
+        invoke_config = build_langchain_config()
+        try:
+            if provider == "gemini":
+                response = await llm.ainvoke(messages, max_output_tokens=max_output_tokens, config=invoke_config)
+            else:
+                response = await llm.ainvoke(messages, max_tokens=max_output_tokens, config=invoke_config)
+        except TypeError as exc:
+            msg = str(exc)
+            if (provider == "gemini" and "max_output_tokens" not in msg) or (
+                provider != "gemini" and "max_tokens" not in msg
+            ):
+                raise
+            response = await llm.ainvoke(messages, config=invoke_config)
+        text = response.content if isinstance(response.content, str) else str(response.content)
+        text = text.strip()
+
+        if not text:
+            logging.error(
+                "Empty structured LLM response",
+                extra={"prompt_preview": prompt[:200]},
+            )
+            raise ValueError("Empty structured LLM response")
+
+        candidate = text
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            candidate = text[start : end + 1]
+
+        try:
+            parsed = json.loads(candidate)
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logging.error(
+                "Failed to parse structured LLM output as JSON",
+                extra={"preview": candidate[:500]},
+                exc_info=exc,
+            )
             raise
-        response = await llm.ainvoke(messages)
-    text = response.content if isinstance(response.content, str) else str(response.content)
-    text = text.strip()
 
-    if not text:
-        logging.error(
-            "Empty structured LLM response",
-            extra={"prompt_preview": prompt[:200]},
-        )
-        raise ValueError("Empty structured LLM response")
+        if not isinstance(parsed, dict):
+            raise ValueError("Structured LLM output is not a JSON object")
 
-    candidate = text
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        candidate = text[start : end + 1]
+        _validate_against_schema(parsed, response_schema)
+        span.update(output=parsed)
 
-    try:
-        parsed = json.loads(candidate)
-    except Exception as exc:  # pragma: no cover - defensive logging
-        logging.error(
-            "Failed to parse structured LLM output as JSON",
-            extra={"preview": candidate[:500]},
-            exc_info=exc,
-        )
-        raise
-
-    if not isinstance(parsed, dict):
-        raise ValueError("Structured LLM output is not a JSON object")
-
-    _validate_against_schema(parsed, response_schema)
-
-    return parsed
+        return parsed

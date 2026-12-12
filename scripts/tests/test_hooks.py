@@ -79,7 +79,7 @@ class HookTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_push_blocks_unmapped_runtime(self):
-        path = self.root / "services/agent-service/agent_service/main.py"
+        path = self.root / "services/crm-service/crm_service/main.py"
         path.parent.mkdir(parents=True)
         path.write_text("# synthetic")
         self.commit()

@@ -14,7 +14,9 @@ COMMANDS = {
     "rpe": [sys.executable, "scripts/test_rpe_contracts.py"],
     "exercises": [sys.executable, "scripts/test_exercises_contracts.py"],
     "accounts": ["uv", "run", "--no-sync", "pytest", "services/accounts-service/tests", "-q", "--tb=short"],
+    "agent": ["uv", "run", "--no-sync", "pytest", "services/agent-service/tests", "-q", "--tb=short"],
     "compose-prod": [sys.executable, "scripts/test_compose_prod.py"],
+    "compose-observability": [sys.executable, "scripts/test_compose_observability.py"],
     "user-max": [
         "uv",
         "run",
@@ -96,6 +98,10 @@ def select_checks(paths):
             selected.add("exercises")
         elif p in {"scripts/test_compose_prod.py", "docker-compose.prod.yml"}:
             selected.add("compose-prod")
+        elif p in {"scripts/test_compose_observability.py", "docker-compose.yml"} or p.startswith(
+            "analytics/langfuse/"
+        ):
+            selected.add("compose-observability")
         elif any(
             f"/specs/{cap}/" in p
             for cap in (
@@ -111,7 +117,9 @@ def select_checks(paths):
         elif p.endswith((".md", ".rst")):
             continue
         elif p == "services/agent-service/agent_service/services/macros_manager.py":
-            selected.add("plan-contracts")
+            selected.update(("plan-contracts", "agent"))
+        elif p.startswith("services/agent-service/"):
+            selected.add("agent")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):
             selected.add("plan-contracts")
         elif p.startswith("services/exercises-service/"):

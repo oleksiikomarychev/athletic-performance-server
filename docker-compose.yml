@@ -73,6 +73,14 @@ services:
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
       - CELERY_PLAN_QUEUE=agent.llm
       - CELERY_TOOLS_QUEUE=agent.tools
+      - LANGFUSE_ENABLED=${LANGFUSE_ENABLED:-false}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-http://langfuse-web:3000}
+      - LANGFUSE_SAMPLE_RATE=${LANGFUSE_SAMPLE_RATE:-1.0}
+      - LANGFUSE_MASK_IO=${LANGFUSE_MASK_IO:-false}
+      - LANGFUSE_USER_ID_HASH_SECRET=${LANGFUSE_USER_ID_HASH_SECRET:-}
+      - LANGFUSE_FLUSH_TIMEOUT_SECONDS=${LANGFUSE_FLUSH_TIMEOUT_SECONDS:-2.0}
     depends_on:
       redis:
         condition: service_healthy
@@ -402,6 +410,14 @@ services:
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
       - CELERY_PLAN_QUEUE=agent.llm
       - CELERY_TOOLS_QUEUE=agent.tools
+      - LANGFUSE_ENABLED=${LANGFUSE_ENABLED:-false}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-http://langfuse-web:3000}
+      - LANGFUSE_SAMPLE_RATE=${LANGFUSE_SAMPLE_RATE:-1.0}
+      - LANGFUSE_MASK_IO=${LANGFUSE_MASK_IO:-false}
+      - LANGFUSE_USER_ID_HASH_SECRET=${LANGFUSE_USER_ID_HASH_SECRET:-}
+      - LANGFUSE_FLUSH_TIMEOUT_SECONDS=${LANGFUSE_FLUSH_TIMEOUT_SECONDS:-2.0}
     ports:
       - "8006:8006"
     depends_on:
@@ -679,6 +695,197 @@ services:
     profiles:
       - analytics
 
+  postgres-langfuse:
+    image: postgres:16-alpine
+    container_name: postgres-langfuse
+    environment:
+      POSTGRES_USER: ${LANGFUSE_PG_USER:-langfuse}
+      POSTGRES_PASSWORD: ${LANGFUSE_PG_PASSWORD:-langfuse_pg_password}
+      POSTGRES_DB: ${LANGFUSE_PG_DB:-langfuse}
+    volumes:
+      - postgres_langfuse_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${LANGFUSE_PG_USER:-langfuse} -d ${LANGFUSE_PG_DB:-langfuse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  redis-langfuse:
+    image: redis:7-alpine
+    container_name: redis-langfuse
+    command:
+      - "sh"
+      - "-c"
+      - "redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"${LANGFUSE_REDIS_PASSWORD:-langfuse_redis_password}\""
+    volumes:
+      - redis_langfuse_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "-c", "REDISCLI_AUTH=\"${LANGFUSE_REDIS_PASSWORD:-langfuse_redis_password}\" redis-cli ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    container_name: rustfs
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadminpassword}
+    ports:
+      - "127.0.0.1:${RUSTFS_S3_PORT:-9090}:9000"
+      - "127.0.0.1:${RUSTFS_CONSOLE_PORT:-9091}:9001"
+    volumes:
+      - rustfs_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://127.0.0.1:9000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  rustfs-init:
+    image: minio/mc:latest
+    container_name: rustfs-init
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    entrypoint:
+      - "/bin/sh"
+      - "-c"
+      - "mc alias set rustfs http://rustfs:9000 \"${RUSTFS_ACCESS_KEY:-rustfsadmin}\" \"${RUSTFS_SECRET_KEY:-rustfsadminpassword}\" && mc mb --ignore-existing rustfs/${LANGFUSE_S3_BUCKET:-langfuse}"
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  clickhouse-langfuse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: clickhouse-langfuse
+    environment:
+      CLICKHOUSE_USER: ${LANGFUSE_CH_USER:-langfuse}
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CH_PASSWORD:-langfuse_ch_password}
+      CLICKHOUSE_DB: ${LANGFUSE_CH_DB:-langfuse}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_langfuse_data:/var/lib/clickhouse
+      - clickhouse_langfuse_logs:/var/log/clickhouse-server
+      - ./analytics/langfuse/clickhouse/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${LANGFUSE_CH_HTTP_PORT:-8124}:8123"
+      - "127.0.0.1:${LANGFUSE_CH_NATIVE_PORT:-9001}:9000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-3}
+    container_name: langfuse-worker
+    restart: unless-stopped
+    depends_on: &langfuse-depends-on
+      postgres-langfuse:
+        condition: service_healthy
+      redis-langfuse:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+      rustfs-init:
+        condition: service_completed_successfully
+      clickhouse-langfuse:
+        condition: service_healthy
+    environment: &langfuse-common-env
+      NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:${LANGFUSE_PORT:-3001}}
+      DATABASE_URL: postgresql://${LANGFUSE_PG_USER:-langfuse}:${LANGFUSE_PG_PASSWORD:-langfuse_pg_password}@postgres-langfuse:5432/${LANGFUSE_PG_DB:-langfuse}
+      SALT: ${LANGFUSE_SALT:-changeme_langfuse_salt_32chars}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: ${LANGFUSE_TELEMETRY_ENABLED:-false}
+      REDIS_HOST: redis-langfuse
+      REDIS_PORT: 6379
+      REDIS_AUTH: ${LANGFUSE_REDIS_PASSWORD:-langfuse_redis_password}
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse-langfuse:9000
+      CLICKHOUSE_URL: http://clickhouse-langfuse:8123
+      CLICKHOUSE_USER: ${LANGFUSE_CH_USER:-langfuse}
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CH_PASSWORD:-langfuse_ch_password}
+      CLICKHOUSE_DB: ${LANGFUSE_CH_DB:-langfuse}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_REGION:-us-east-1}
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rustfsadminpassword}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://rustfs:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_REGION:-us-east-1}
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rustfsadminpassword}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://rustfs:9000
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      LANGFUSE_S3_BATCH_EXPORT_ENABLED: "true"
+      LANGFUSE_S3_BATCH_EXPORT_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+      LANGFUSE_S3_BATCH_EXPORT_REGION: ${LANGFUSE_S3_REGION:-us-east-1}
+      LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rustfsadminpassword}
+      LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: http://rustfs:9000
+      LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_BATCH_EXPORT_PREFIX: exports/
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-3}
+    container_name: langfuse-web
+    restart: unless-stopped
+    depends_on: *langfuse-depends-on
+    ports:
+      - "${LANGFUSE_PORT:-3001}:3000"
+    environment:
+      <<: *langfuse-common-env
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-changeme_nextauth_secret_32chars}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_PUBLIC_ENDPOINT:-http://localhost:${RUSTFS_S3_PORT:-9090}}
+      LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: http://rustfs:9000
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+    networks:
+      - workout-net
+    profiles:
+      - observability
+
 volumes:
   exercises_data:
   user_max_data:
@@ -693,6 +900,11 @@ volumes:
   kafka_data:
   clickhouse_data:
   clickhouse_logs:
+  postgres_langfuse_data:
+  redis_langfuse_data:
+  rustfs_data:
+  clickhouse_langfuse_data:
+  clickhouse_langfuse_logs:
 
 networks:
   workout-net:

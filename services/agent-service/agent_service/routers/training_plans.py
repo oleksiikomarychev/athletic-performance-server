@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import structlog
 from backend_common.celery_utils import build_task_status_response, enqueue_task
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends
 
 from ..celery_app import celery_app
 from ..dependencies import get_current_user_id
+from ..observability import observe_span, propagate_trace_attributes
 from ..schemas.task_responses import TaskStatusResponse, TaskSubmissionResponse
 from ..schemas.user_data import UserDataInput
 from ..tasks.plan_tasks import (
@@ -23,19 +25,33 @@ logger = structlog.get_logger(__name__)
 
 
 def _submit_task(task_fn: Callable[..., Any], user_data: UserDataInput, user_id: str) -> TaskSubmissionResponse:
-    payload = enqueue_task(
-        task_fn,
-        logger=logger,
-        log_event="training_plan_task_enqueued",
-        task_kwargs={
-            "user_data": user_data.model_dump(mode="json"),
-            "user_id": user_id,
-        },
-        log_extra={
-            "user_id": user_id,
-        },
-    )
-    return TaskSubmissionResponse(**payload)
+    task_name = getattr(task_fn, "name", getattr(task_fn, "__name__", "training_plan"))
+    with observe_span(
+        "http-plan-generation-enqueue",
+        as_type="span",
+        input={"task_name": task_name, "goals": user_data.goals},
+        metadata={"task_name": task_name},
+    ) as span:
+        with propagate_trace_attributes(
+            user_id=user_id,
+            tags=["feature:plan_generation", "transport:http_celery"],
+            metadata={"task_name": task_name},
+            trace_name="http-plan-generation-enqueue",
+        ):
+            payload = enqueue_task(
+                task_fn,
+                logger=logger,
+                log_event="training_plan_task_enqueued",
+                task_kwargs={
+                    "user_data": user_data.model_dump(mode="json"),
+                    "user_id": user_id,
+                },
+                log_extra={
+                    "user_id": user_id,
+                },
+            )
+            span.update(output=payload)
+            return TaskSubmissionResponse(**payload)
 
 
 @router.post("/generate-plan/", response_model=TaskSubmissionResponse)

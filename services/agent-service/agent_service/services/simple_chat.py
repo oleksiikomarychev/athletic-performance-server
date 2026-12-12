@@ -5,6 +5,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from ..observability import build_langchain_config, observe_span
 from ..prompts.simple_chat import DEFAULT_SYSTEM_PROMPT
 from .langchain_runtime import get_chat_llm
 
@@ -62,11 +63,17 @@ class SimpleChatSession:
             else:
                 messages.append(HumanMessage(content=content))
 
-        response = await self._llm.ainvoke(messages)
-        text = response.content if isinstance(response.content, str) else str(response.content)
-        text = text.strip()
-        self.history.append({"role": "assistant", "content": text})
-        return text
+        with observe_span(
+            "simple-chat-response",
+            as_type="chain",
+            input={"message": user_input, "history_turns": len(self.history)},
+        ) as span:
+            response = await self._llm.ainvoke(messages, config=build_langchain_config())
+            text = response.content if isinstance(response.content, str) else str(response.content)
+            text = text.strip()
+            self.history.append({"role": "assistant", "content": text})
+            span.update(output=text)
+            return text
 
 
 async def simple_chat_generator(

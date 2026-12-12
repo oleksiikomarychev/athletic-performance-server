@@ -6,6 +6,7 @@ from celery.result import AsyncResult
 from fastapi import WebSocket
 
 from ..celery_app import celery_app
+from ..observability import observe_span, record_turn_output
 from ..prompts.simple_chat import PLAN_DETAILS_SYSTEM_PROMPT
 from ..tasks.mass_edit_tasks import execute_applied_mass_edit_task, execute_mass_edit_agent_task
 from .conversation_graph import fsm_plan_generator
@@ -104,12 +105,19 @@ class MassEditActiveHandler:
             )
             return chat_state, fsm_state, session_context, mode, True
 
-        task = execute_applied_mass_edit_task.delay(
-            applied_plan_id=applied_plan_id,
-            user_id=user_id,
-            mode="apply",
-            prompt=instructions,
-        )
+        with observe_span(
+            "mass-edit-enqueue",
+            as_type="chain",
+            input={"applied_plan_id": applied_plan_id, "instructions": instructions},
+            metadata={"variant": "applied_plan"},
+        ) as enqueue_span:
+            task = execute_applied_mass_edit_task.delay(
+                applied_plan_id=applied_plan_id,
+                user_id=user_id,
+                mode="apply",
+                prompt=instructions,
+            )
+            enqueue_span.update(output={"task_id": task.id, "status": task.status})
 
         await websocket.send_json(
             {
@@ -148,14 +156,20 @@ class MassEditActiveHandler:
                 }
             )
 
-        await _stream_mass_edit_task(
-            task=task,
-            websocket=websocket,
-            session_id=session_id,
-            build_progress_payload=lambda status: {"variant": "applied_plan"},
-            build_error_message=lambda err: f"Applied-plan mass edit failed: {err}",
-            handle_success_result=_handle_success,
-        )
+        with observe_span(
+            "mass-edit-ws-stream",
+            as_type="span",
+            input={"task_id": task.id, "variant": "applied_plan"},
+        ) as stream_span:
+            await _stream_mass_edit_task(
+                task=task,
+                websocket=websocket,
+                session_id=session_id,
+                build_progress_payload=lambda status: {"variant": "applied_plan"},
+                build_error_message=lambda err: f"Applied-plan mass edit failed: {err}",
+                handle_success_result=_handle_success,
+            )
+            stream_span.update(output={"task_id": task.id})
 
         return chat_state, fsm_state, session_context, mode, True
 
@@ -268,12 +282,19 @@ class MassEditFlexHandler:
             return chat_state, fsm_state, session_context, mode, True
 
         if use_applied_plan:
-            task = execute_applied_mass_edit_task.delay(
-                applied_plan_id=ctx_applied_plan_id,
-                user_id=user_id,
-                mode=mass_edit_mode,
-                prompt=instructions,
-            )
+            with observe_span(
+                "mass-edit-enqueue",
+                as_type="chain",
+                input={"applied_plan_id": ctx_applied_plan_id, "mode": mass_edit_mode, "instructions": instructions},
+                metadata={"variant": "applied_plan"},
+            ) as enqueue_span:
+                task = execute_applied_mass_edit_task.delay(
+                    applied_plan_id=ctx_applied_plan_id,
+                    user_id=user_id,
+                    mode=mass_edit_mode,
+                    prompt=instructions,
+                )
+                enqueue_span.update(output={"task_id": task.id, "status": task.status})
             await websocket.send_json(
                 {
                     "type": "mass_edit_task",
@@ -286,12 +307,19 @@ class MassEditFlexHandler:
                 }
             )
         else:
-            task = execute_mass_edit_agent_task.delay(
-                plan_id=plan_id,
-                user_id=user_id,
-                mode=mass_edit_mode,
-                prompt=instructions,
-            )
+            with observe_span(
+                "mass-edit-enqueue",
+                as_type="chain",
+                input={"plan_id": plan_id, "mode": mass_edit_mode, "instructions": instructions},
+                metadata={"variant": "calendar_plan"},
+            ) as enqueue_span:
+                task = execute_mass_edit_agent_task.delay(
+                    plan_id=plan_id,
+                    user_id=user_id,
+                    mode=mass_edit_mode,
+                    prompt=instructions,
+                )
+                enqueue_span.update(output={"task_id": task.id, "status": task.status})
             await websocket.send_json(
                 {
                     "type": "mass_edit_task",
@@ -359,14 +387,20 @@ class MassEditFlexHandler:
                     }
                 )
 
-        await _stream_mass_edit_task(
-            task=task,
-            websocket=websocket,
-            session_id=session_id,
-            build_progress_payload=lambda status: {},
-            build_error_message=lambda err: f"Mass edit failed: {err}",
-            handle_success_result=_handle_success,
-        )
+        with observe_span(
+            "mass-edit-ws-stream",
+            as_type="span",
+            input={"task_id": task.id, "variant": task_variant},
+        ) as stream_span:
+            await _stream_mass_edit_task(
+                task=task,
+                websocket=websocket,
+                session_id=session_id,
+                build_progress_payload=lambda status: {},
+                build_error_message=lambda err: f"Mass edit failed: {err}",
+                handle_success_result=_handle_success,
+            )
+            stream_span.update(output={"task_id": task.id})
 
         return chat_state, fsm_state, session_context, mode, True
 
@@ -405,6 +439,7 @@ class FsmHandler:
                 user_id=user_id,
             )
             if reply:
+                record_turn_output(reply)
                 await websocket.send_json(
                     {
                         "type": "message",
@@ -447,15 +482,26 @@ class PlainChatHandler:
         active_applied_plan_id: int | None = None
 
         if screen is not None:
-            screen_config = await self.screen_tools_builder.build(
-                screen=screen,
-                session_context=session_context,
-                user_id=user_id,
-                content=content,
-            )
-            tools = screen_config.tools
-            arguments_prompt = screen_config.arguments_prompt
-            active_applied_plan_id = screen_config.active_applied_plan_id
+            with observe_span(
+                "screen-tools-build",
+                as_type="retriever",
+                input={"screen": screen, "message": content},
+            ) as build_span:
+                screen_config = await self.screen_tools_builder.build(
+                    screen=screen,
+                    session_context=session_context,
+                    user_id=user_id,
+                    content=content,
+                )
+                tools = screen_config.tools
+                arguments_prompt = screen_config.arguments_prompt
+                active_applied_plan_id = screen_config.active_applied_plan_id
+                build_span.update(
+                    output={
+                        "tools": [t.name for t in tools],
+                        "active_applied_plan_id": active_applied_plan_id,
+                    }
+                )
 
         if tools and arguments_prompt:
             try:
@@ -470,15 +516,21 @@ class PlainChatHandler:
 
             handled = False
             if result and result.decision_type == "tool_call" and isinstance(result.tool_result, dict):
-                chat_state, handled = await self.tool_result_dispatcher.dispatch(
-                    result=result,
-                    websocket=websocket,
-                    session_id=session_id,
-                    user_id=user_id,
-                    chat_state=chat_state,
-                    content=content,
-                    active_applied_plan_id=active_applied_plan_id,
-                )
+                with observe_span(
+                    "tool-result-dispatch",
+                    as_type="chain",
+                    input={"tool_name": result.tool_name, "decision_type": result.decision_type},
+                ) as dispatch_span:
+                    chat_state, handled = await self.tool_result_dispatcher.dispatch(
+                        result=result,
+                        websocket=websocket,
+                        session_id=session_id,
+                        user_id=user_id,
+                        chat_state=chat_state,
+                        content=content,
+                        active_applied_plan_id=active_applied_plan_id,
+                    )
+                    dispatch_span.update(output={"handled": handled})
             if handled:
                 return chat_state, fsm_state, session_context, mode, True
 
@@ -494,6 +546,8 @@ class PlainChatHandler:
         chat_state = result.get("state") if isinstance(result.get("state"), dict) else chat_state
         reply = result.get("reply")
         if reply:
+            if reply:
+                record_turn_output(reply)
             await websocket.send_json(
                 {
                     "type": "message",

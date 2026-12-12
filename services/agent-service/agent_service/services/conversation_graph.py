@@ -14,6 +14,7 @@ from google.api_core.exceptions import ResourceExhausted
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..config import Settings
+from ..observability import build_langchain_config, observe_span
 from ..prompts.conversation import (
     EXTRACT_USER_DATA_SYSTEM_PROMPT,
     build_state_completion_system_prompt,
@@ -182,29 +183,32 @@ class AutonomyManager:
             HumanMessage(content=user_text),
         ]
         extracted: dict = {}
-        try:
-            resp = self.llm.invoke(prompt)
-            content = resp.content if isinstance(resp.content, str) else str(resp.content)
-            extracted = self._loads_relaxed(content)
-            if not isinstance(extracted, dict):
+        with observe_span("fsm-extract-user-data", as_type="chain", input={"user_text": user_text}) as span:
+            try:
+                resp = self.llm.invoke(prompt, config=build_langchain_config())
+                content = resp.content if isinstance(resp.content, str) else str(resp.content)
+                extracted = self._loads_relaxed(content)
+                if not isinstance(extracted, dict):
+                    extracted = {}
+            except Exception as exc:
+                logging.exception("LLM error in extract_user_data: %s", exc)
+                span.update(level="ERROR", status_message=str(exc)[:300])
                 extracted = {}
-        except Exception as exc:
-            logging.exception("LLM error in extract_user_data: %s", exc)
-            extracted = {}
 
-        merged: dict = dict(extracted)
+            merged: dict = dict(extracted)
 
-        canonical_goals = self._canonicalize_goals(merged.get("goals"))
-        if canonical_goals is not None:
-            merged["goals"] = canonical_goals
-        else:
-            merged.pop("goals", None)
+            canonical_goals = self._canonicalize_goals(merged.get("goals"))
+            if canonical_goals is not None:
+                merged["goals"] = canonical_goals
+            else:
+                merged.pop("goals", None)
 
-        notes_prev = str(merged.get("notes") or "").strip()
-        if user_text and user_text not in notes_prev:
-            merged["notes"] = (notes_prev + (" | " if notes_prev else "") + user_text).strip()
+            notes_prev = str(merged.get("notes") or "").strip()
+            if user_text and user_text not in notes_prev:
+                merged["notes"] = (notes_prev + (" | " if notes_prev else "") + user_text).strip()
 
-        return merged
+            span.update(output=merged)
+            return merged
 
     def generate_question(self, state: ConversationState, context: list[str], collected_data: dict) -> str:
         state_key = state.value
@@ -222,22 +226,32 @@ class AutonomyManager:
                 )
             ),
         ]
-        try:
-            response = self.llm.invoke(prompt)
-        except ResourceExhausted:
-            logging.warning("Gemini quota exceeded in generate_question; falling back to default question")
-            return "Ошибка апи ключа"
-        except Exception as e:
-            logging.exception("LLM error in generate_question: %s", e)
-            return "ллм не может сгенерировать вопрос"
+        with observe_span(
+            "fsm-generate-question",
+            as_type="chain",
+            input={"state": state_key, "missing": missing_items},
+        ) as span:
+            try:
+                response = self.llm.invoke(prompt, config=build_langchain_config())
+            except ResourceExhausted as exc:
+                logging.warning("Gemini quota exceeded in generate_question; falling back to default question")
+                span.update(level="ERROR", status_message=str(exc)[:300])
+                return "Ошибка апи ключа"
+            except Exception as e:
+                logging.exception("LLM error in generate_question: %s", e)
+                span.update(level="ERROR", status_message=str(e)[:300])
+                return "ллм не может сгенерировать вопрос"
 
-        content = response.content.strip()
-        if not content:
-            return "Не могли бы уточнить ваши цели?"
+            content = response.content.strip()
+            if not content:
+                fallback = "Не могли бы уточнить ваши цели?"
+                span.update(output=fallback)
+                return fallback
 
-        if content[-1] not in "?？":
-            content = content.rstrip(" .!…") + "?"
-        return content
+            if content[-1] not in "?？":
+                content = content.rstrip(" .!…") + "?"
+            span.update(output=content)
+            return content
 
     def is_state_complete(self, state: ConversationState, context: list[str]) -> bool:
         state_key = state.value
@@ -247,18 +261,26 @@ class AutonomyManager:
             SystemMessage(content=build_state_completion_system_prompt(state_key, requirements)),
             HumanMessage(content=f"Полный контекст диалога:\n{' '.join(context)}"),
         ]
-        try:
-            resp = self.llm.invoke(cot_prompt)
-            complete, missing, followup = self._parse_cot_verdict(resp.content)
-            self.last_missing_requirements = missing
-            self.last_followup_question = followup
-            return complete
-        except ResourceExhausted:
-            logging.warning("Gemini quota exceeded in is_state_complete; assuming state incomplete")
-            return False
-        except Exception as e:
-            logging.exception("LLM error in is_state_complete (CoT): %s", e)
-            return False
+        with observe_span(
+            "fsm-check-state-complete",
+            as_type="chain",
+            input={"state": state_key, "requirements": requirements_list},
+        ) as span:
+            try:
+                resp = self.llm.invoke(cot_prompt, config=build_langchain_config())
+                complete, missing, followup = self._parse_cot_verdict(resp.content)
+                self.last_missing_requirements = missing
+                self.last_followup_question = followup
+                span.update(output={"complete": complete, "missing": missing})
+                return complete
+            except ResourceExhausted as exc:
+                logging.warning("Gemini quota exceeded in is_state_complete; assuming state incomplete")
+                span.update(level="ERROR", status_message=str(exc)[:300])
+                return False
+            except Exception as e:
+                logging.exception("LLM error in is_state_complete (CoT): %s", e)
+                span.update(level="ERROR", status_message=str(e)[:300])
+                return False
 
     def _parse_cot_verdict(self, text: str) -> tuple[bool, list[str], str | None]:
         verdict_match = re.search(r"VERDICT:\s*(COMPLETE|INCOMPLETE)", text, re.I)
@@ -298,15 +320,24 @@ class AutonomyManager:
             ),
         ]
 
-        try:
-            resp = self.llm.invoke(validation_prompt)
-            return self._parse_validation_result(resp.content)
-        except ResourceExhausted:
-            logging.warning("Gemini quota exceeded in validate_user_data; skipping validation")
-            return True, []
-        except Exception as e:
-            logging.exception("LLM error in validate_user_data: %s", e)
-            return True, []
+        with observe_span(
+            "fsm-validate-user-data",
+            as_type="guardrail",
+            input={"goals": collected_data.get("goals", []), "notes": collected_data.get("notes")},
+        ) as span:
+            try:
+                resp = self.llm.invoke(validation_prompt, config=build_langchain_config())
+                is_valid, warnings = self._parse_validation_result(resp.content)
+                span.update(output={"valid": is_valid, "warnings": warnings})
+                return is_valid, warnings
+            except ResourceExhausted as exc:
+                logging.warning("Gemini quota exceeded in validate_user_data; skipping validation")
+                span.update(level="ERROR", status_message=str(exc)[:300])
+                return True, []
+            except Exception as e:
+                logging.exception("LLM error in validate_user_data: %s", e)
+                span.update(level="ERROR", status_message=str(e)[:300])
+                return True, []
 
     def _parse_validation_result(self, text: str) -> tuple[bool, list[str]]:
         valid_match = re.search(r"VALID:\s*(YES|NO)", text, re.I)
@@ -420,6 +451,18 @@ class ConversationGraph:
             return f"TEMP_PLAN_{int(time.time())}"
 
     async def process_response(self, user_input: str) -> tuple[str, bool]:
+        initial_state = self.current_state()
+        with observe_span(
+            "fsm-plan-turn",
+            as_type="agent",
+            input={"user_input": user_input},
+            metadata={"fsm_state": initial_state.value},
+        ) as span:
+            reply, done = await self._process_response_inner(user_input)
+            span.update(output={"reply": reply, "done": done, "next_state": self.current_state().value})
+            return reply, done
+
+    async def _process_response_inner(self, user_input: str) -> tuple[str, bool]:
         self._add_user_message(user_input)
 
         extractor_input = self._build_extractor_input(user_input)

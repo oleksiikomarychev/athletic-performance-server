@@ -8,6 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import tool as lc_tool
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from ..observability import build_langchain_config, observe_span
 from ..prompts.tool_agent import build_tools_decision_system_prompt
 from .langchain_runtime import get_chat_llm
 
@@ -151,68 +152,88 @@ async def run_tools_agent(
     if not tools:
         raise ValueError("run_tools_agent requires at least one tool")
 
-    executor = _create_agent_executor(tools, temperature=temperature)
+    with observe_span(
+        "tool-calling-agent",
+        as_type="agent",
+        input={"prompt": user_prompt},
+        metadata={
+            "tools": [t.name for t in tools],
+            "temperature": temperature,
+        },
+    ) as span:
+        executor = _create_agent_executor(tools, temperature=temperature)
 
-    result: dict[str, Any] = await executor.ainvoke({"input": user_prompt})
-    output = result.get("output")
-    intermediate_steps = result.get("intermediate_steps", [])
+        result: dict[str, Any] = await executor.ainvoke({"input": user_prompt}, config=build_langchain_config())
+        output = result.get("output")
+        intermediate_steps = result.get("intermediate_steps", [])
 
-    decision_type: str = "answer"
-    tool_name: str | None = None
-    arguments_value: dict[str, Any] = {}
-    tool_result: Any = None
+        decision_type: str = "answer"
+        tool_name: str | None = None
+        arguments_value: dict[str, Any] = {}
+        tool_result: Any = None
 
-    if intermediate_steps:
-        decision_type = "tool_call"
+        if intermediate_steps:
+            decision_type = "tool_call"
 
-        last_step = intermediate_steps[-1]
-        if isinstance(last_step, tuple) and len(last_step) == 2:
-            action, observation = last_step  # type: ignore[misc]
-            tool_name = getattr(action, "tool", None)
-            tool_input = getattr(action, "tool_input", None)
-            if isinstance(tool_input, dict):
-                arguments_value = tool_input
-            elif tool_input is not None:
-                arguments_value = {"input": tool_input}
-            tool_result = observation
+            last_step = intermediate_steps[-1]
+            if isinstance(last_step, tuple) and len(last_step) == 2:
+                action, observation = last_step  # type: ignore[misc]
+                tool_name = getattr(action, "tool", None)
+                tool_input = getattr(action, "tool_input", None)
+                if isinstance(tool_input, dict):
+                    arguments_value = tool_input
+                elif tool_input is not None:
+                    arguments_value = {"input": tool_input}
+                tool_result = observation
 
-    if decision_type == "answer" and not output:
-        decision_type = "error"
+        if decision_type == "answer" and not output:
+            decision_type = "error"
 
-    steps_serialized: list[dict[str, Any]] = []
-    for step in intermediate_steps:
-        if not (isinstance(step, tuple) and len(step) == 2):
-            continue
-        action, observation = step
-        steps_serialized.append(
-            {
-                "tool": getattr(action, "tool", None),
-                "tool_input": getattr(action, "tool_input", None),
-                "observation_preview": str(observation)[:500],
-            }
+        steps_serialized: list[dict[str, Any]] = []
+        for step in intermediate_steps:
+            if not (isinstance(step, tuple) and len(step) == 2):
+                continue
+            action, observation = step
+            steps_serialized.append(
+                {
+                    "tool": getattr(action, "tool", None),
+                    "tool_input": getattr(action, "tool_input", None),
+                    "observation_preview": str(observation)[:500],
+                }
+            )
+
+        raw_decision: dict[str, Any] = {
+            "output": output,
+            "steps": steps_serialized,
+        }
+
+        answer: str | None
+        if isinstance(output, str):
+            answer = output
+        elif output is None:
+            answer = None
+        else:
+            answer = str(output)
+
+        if decision_type == "error":
+            span.update(level="ERROR", status_message="Empty agent output", output=raw_decision)
+        else:
+            span.update(
+                output={
+                    "decision_type": decision_type,
+                    "tool_name": tool_name,
+                    "answer": answer,
+                }
+            )
+
+        return ToolCallResult(
+            decision_type=decision_type,
+            tool_name=tool_name,
+            arguments=arguments_value,
+            answer=answer,
+            tool_result=tool_result,
+            raw_decision=raw_decision,
         )
-
-    raw_decision: dict[str, Any] = {
-        "output": output,
-        "steps": steps_serialized,
-    }
-
-    answer: str | None
-    if isinstance(output, str):
-        answer = output
-    elif output is None:
-        answer = None
-    else:
-        answer = str(output)
-
-    return ToolCallResult(
-        decision_type=decision_type,
-        tool_name=tool_name,
-        arguments=arguments_value,
-        answer=answer,
-        tool_result=tool_result,
-        raw_decision=raw_decision,
-    )
 
 
 async def decide_tool_call(
