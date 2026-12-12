@@ -759,8 +759,6 @@ services:
       start_period: 15s
     networks:
       - workout-net
-    profiles:
-      - observability
 
   rustfs-init:
     image: minio/mc:latest
@@ -771,11 +769,9 @@ services:
     entrypoint:
       - "/bin/sh"
       - "-c"
-      - "mc alias set rustfs http://rustfs:9000 \"${RUSTFS_ACCESS_KEY:-rustfsadmin}\" \"${RUSTFS_SECRET_KEY:-rustfsadminpassword}\" && mc mb --ignore-existing rustfs/${LANGFUSE_S3_BUCKET:-langfuse}"
+      - "mc alias set rustfs http://rustfs:9000 \"${RUSTFS_ACCESS_KEY:-rustfsadmin}\" \"${RUSTFS_SECRET_KEY:-rustfsadminpassword}\" && mc mb --ignore-existing rustfs/${LANGFUSE_S3_BUCKET:-langfuse} rustfs/${MEDIA_S3_BUCKET:-workout-media}"
     networks:
       - workout-net
-    profiles:
-      - observability
 
   clickhouse-langfuse:
     image: clickhouse/clickhouse-server:24.8
