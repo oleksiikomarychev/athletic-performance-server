@@ -16,6 +16,8 @@ from ..models import (
     CoachAthleteNote,
     CoachAthletePayment,
     CoachAthleteTag,
+    CoachingEntitlement,
+    CoachRatingSyncState,
     CoachReview,
 )
 
@@ -61,60 +63,47 @@ async def purge_user(
     )
 
     await db.execute(
-        update(CoachAthleteNote)
-        .where(CoachAthleteNote.link_id.in_(affected_link_ids))
-        .values(text="[deleted]")
+        update(CoachAthleteNote).where(CoachAthleteNote.link_id.in_(affected_link_ids)).values(text="[deleted]")
     )
     await db.execute(
-        update(CoachAthleteEvent)
-        .where(CoachAthleteEvent.link_id.in_(affected_link_ids))
-        .values(payload=None)
+        update(CoachAthleteEvent).where(CoachAthleteEvent.link_id.in_(affected_link_ids)).values(payload=None)
     )
 
+    await db.execute(update(CoachAthleteLink).where(CoachAthleteLink.coach_id == user_id).values(coach_id=tombstone))
     await db.execute(
-        update(CoachAthleteLink)
-        .where(CoachAthleteLink.coach_id == user_id)
-        .values(coach_id=tombstone)
-    )
-    await db.execute(
-        update(CoachAthleteLink)
-        .where(CoachAthleteLink.athlete_id == user_id)
-        .values(athlete_id=tombstone)
+        update(CoachAthleteLink).where(CoachAthleteLink.athlete_id == user_id).values(athlete_id=tombstone)
     )
 
+    await db.execute(update(CoachAthleteNote).where(CoachAthleteNote.author_id == user_id).values(author_id=tombstone))
     await db.execute(
-        update(CoachAthleteNote)
-        .where(CoachAthleteNote.author_id == user_id)
-        .values(author_id=tombstone)
+        update(CoachAthletePayment).where(CoachAthletePayment.coach_id == user_id).values(coach_id=tombstone)
     )
     await db.execute(
-        update(CoachAthletePayment)
-        .where(CoachAthletePayment.coach_id == user_id)
-        .values(coach_id=tombstone)
+        update(CoachAthletePayment).where(CoachAthletePayment.athlete_id == user_id).values(athlete_id=tombstone)
     )
     await db.execute(
-        update(CoachAthletePayment)
-        .where(CoachAthletePayment.athlete_id == user_id)
-        .values(athlete_id=tombstone)
+        update(CoachingEntitlement)
+        .where(
+            (CoachingEntitlement.coach_id == user_id) | (CoachingEntitlement.athlete_id == user_id),
+            CoachingEntitlement.status.in_(["pending", "active", "grace_period", "canceled_at_period_end"]),
+        )
+        .values(status="revoked", updated_at=now)
     )
     await db.execute(
-        update(CoachAthleteEvent)
-        .where(CoachAthleteEvent.actor_id == user_id)
-        .values(actor_id=tombstone)
+        update(CoachingEntitlement).where(CoachingEntitlement.coach_id == user_id).values(coach_id=tombstone)
     )
+    await db.execute(
+        update(CoachingEntitlement).where(CoachingEntitlement.athlete_id == user_id).values(athlete_id=tombstone)
+    )
+    await db.execute(update(CoachAthleteEvent).where(CoachAthleteEvent.actor_id == user_id).values(actor_id=tombstone))
 
     await db.execute(
-        update(CoachReview)
-        .where(CoachReview.reviewer_id == user_id)
-        .values(reviewer_id=tombstone, comment="[deleted]")
+        update(CoachReview).where(CoachReview.reviewer_id == user_id).values(reviewer_id=tombstone, comment="[deleted]")
     )
-    await db.execute(
-        update(CoachReview)
-        .where(CoachReview.coach_id == user_id)
-        .values(coach_id=tombstone)
-    )
+    await db.execute(update(CoachReview).where(CoachReview.coach_id == user_id).values(coach_id=tombstone))
 
     await db.execute(delete(CoachAthleteTag).where(CoachAthleteTag.owner_id == user_id))
+    await db.execute(delete(CoachRatingSyncState).where(CoachRatingSyncState.coach_id == user_id))
 
     await db.commit()
 

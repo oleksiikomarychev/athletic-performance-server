@@ -67,8 +67,20 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(p=p):
                 self.assertEqual(gate.select_checks({p}), (expected, []))
 
+    def test_known_coaching_area_selects_coaching_contracts(self):
+        for p in (
+            "services/crm-service/crm_service/main.py",
+            "messaging-service/channels.py",
+            "scripts/test_coaching_contracts.py",
+            "tests/integration/test_coaching_contracts.py",
+            "openspec/specs/coaching-relationships/spec.md",
+            "openspec/specs/coaching-entitlements/spec.md",
+        ):
+            with self.subTest(p=p):
+                self.assertEqual(gate.select_checks({p}), (["coaching-contracts"], []))
+
     def test_unknown_runtime_and_requirements_are_not_docs(self):
-        for p in ("services/crm-service/crm_service/main.py", "analytics/test.sql", "requirements.txt"):
+        for p in ("social-service/main.py", "analytics/test.sql", "requirements.txt"):
             with self.subTest(p=p):
                 self.assertEqual(gate.select_checks({p}), ([], [p]))
 
@@ -78,7 +90,7 @@ class SelectionTests(unittest.TestCase):
     def test_unknown_area_blocks_without_running_suite(self):
         with patch.object(gate.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "No safe check"):
-                gate.run_checks({"services/crm-service/crm_service/main.py"})
+                gate.run_checks({"social-service/main.py"})
             run.assert_not_called()
 
     def test_list_only_does_not_execute(self):

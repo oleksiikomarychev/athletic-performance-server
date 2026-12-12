@@ -8,13 +8,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class CoachAthleteStatus(StrEnum):
     pending = "pending"
+    accepted = "accepted"
     active = "active"
-    paused = "paused"
+    declined = "declined"
+    cancelled = "cancelled"
+    expired = "expired"
     ended = "ended"
 
 
 class CoachAthleteLinkBase(BaseModel):
-    athlete_id: str | None = Field(None, description="ID подопечного (атлета)")
+    athlete_id: str | None = Field(
+        None, description="ID подопечного (атлета); одностороннее создание тренером запрещено"
+    )
     coach_id: str | None = Field(None, description="ID тренера")
     note: str | None = Field(None, description="Сообщение при запросе коучинга")
 
@@ -39,6 +44,8 @@ class CoachAthleteLinkResponse(BaseModel):
     channel_id: str | None = None
     created_at: datetime
     updated_at: datetime
+    accepted_at: datetime | None = None
+    expires_at: datetime | None = None
     ended_at: datetime | None = None
     ended_reason: str | None = None
 

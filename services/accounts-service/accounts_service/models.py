@@ -126,6 +126,7 @@ class UserSettings(Base):
     locale = Column(String, nullable=False, server_default="en")
     timezone = Column(String, nullable=True)
     notifications_enabled = Column(Boolean, nullable=False, server_default="true")
+    training_data_public = Column(Boolean, nullable=False, default=True, server_default="true")
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True),

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import structlog
@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
+from ..models.entitlements import CoachingEntitlement
 from ..models.relationships import (
     CoachAthleteEvent,
     CoachAthleteLink,
@@ -34,6 +35,129 @@ from ..schemas.relationships import (
 logger = structlog.get_logger(__name__)
 MESSAGING_GATEWAY_URL = (settings.MESSAGING_GATEWAY_URL or "http://gateway:8000/api/v1/messaging").rstrip("/")
 INTERNAL_GATEWAY_SECRET = (settings.INTERNAL_GATEWAY_SECRET or "").strip()
+
+LIVE_LINK_STATUSES: tuple[str, ...] = (
+    CoachAthleteStatus.pending.value,
+    CoachAthleteStatus.accepted.value,
+    CoachAthleteStatus.active.value,
+)
+ENTITLED_STATUSES: tuple[str, ...] = ("active", "canceled_at_period_end", "grace_period")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _effective_entitlement_end(ent: CoachingEntitlement) -> datetime | None:
+    if ent.status == "grace_period":
+        return _as_utc(ent.grace_until)
+    return _as_utc(ent.current_period_end)
+
+
+async def expire_stale_links(
+    db: AsyncSession,
+    *,
+    athlete_id: str | None = None,
+    coach_id: str | None = None,
+    link_id: int | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Lazily or periodically transition expired pending/accepted links and expired active subscriptions."""
+    current = _as_utc(now) or _utcnow()
+    changed = 0
+
+    # 1. Expire pending/accepted links past expires_at
+    ttl_stmt = select(CoachAthleteLink).where(
+        CoachAthleteLink.status.in_([CoachAthleteStatus.pending.value, CoachAthleteStatus.accepted.value]),
+        CoachAthleteLink.expires_at.isnot(None),
+        CoachAthleteLink.expires_at <= current,
+    )
+    if athlete_id is not None:
+        ttl_stmt = ttl_stmt.where(CoachAthleteLink.athlete_id == athlete_id)
+    if coach_id is not None:
+        ttl_stmt = ttl_stmt.where(CoachAthleteLink.coach_id == coach_id)
+    if link_id is not None:
+        ttl_stmt = ttl_stmt.where(CoachAthleteLink.id == link_id)
+
+    ttl_res = await db.execute(ttl_stmt)
+    for link in ttl_res.scalars().all():
+        old_status = link.status
+        link.status = CoachAthleteStatus.expired.value
+        link.ended_at = current
+        link.ended_reason = "ttl_expired"
+        link.expires_at = None
+        _log_coach_athlete_event(
+            db=db,
+            link_id=link.id,
+            actor_id=None,
+            event_type="status_changed",
+            payload={"from_status": old_status, "to_status": link.status, "ended_reason": link.ended_reason},
+        )
+        changed += 1
+
+    # 2. Expire active links whose latest entitlement period/grace has ended
+    active_stmt = select(CoachAthleteLink).where(CoachAthleteLink.status == CoachAthleteStatus.active.value)
+    if athlete_id is not None:
+        active_stmt = active_stmt.where(CoachAthleteLink.athlete_id == athlete_id)
+    if coach_id is not None:
+        active_stmt = active_stmt.where(CoachAthleteLink.coach_id == coach_id)
+    if link_id is not None:
+        active_stmt = active_stmt.where(CoachAthleteLink.id == link_id)
+
+    active_res = await db.execute(active_stmt)
+    active_links = list(active_res.scalars().all())
+    for link in active_links:
+        ent_stmt = (
+            select(CoachingEntitlement)
+            .where(CoachingEntitlement.link_id == link.id)
+            .order_by(CoachingEntitlement.created_at.desc(), CoachingEntitlement.id.desc())
+            .limit(1)
+        )
+        ent = (await db.execute(ent_stmt)).scalar_one_or_none()
+        if ent is None:
+            continue
+        if ent.status in ENTITLED_STATUSES:
+            eff_end = _effective_entitlement_end(ent)
+            if eff_end is not None and eff_end <= current:
+                ent.status = "expired"
+                ent.updated_at = current
+                old_status = link.status
+                link.status = CoachAthleteStatus.ended.value
+                link.ended_at = current
+                link.ended_reason = "subscription_expired"
+                _log_coach_athlete_event(
+                    db=db,
+                    link_id=link.id,
+                    actor_id=None,
+                    event_type="status_changed",
+                    payload={"from_status": old_status, "to_status": link.status, "ended_reason": link.ended_reason},
+                )
+                changed += 1
+        elif ent.status in ("expired", "revoked"):
+            old_status = link.status
+            link.status = CoachAthleteStatus.ended.value
+            link.ended_at = current
+            link.ended_reason = "subscription_revoked" if ent.status == "revoked" else "subscription_expired"
+            _log_coach_athlete_event(
+                db=db,
+                link_id=link.id,
+                actor_id=None,
+                event_type="status_changed",
+                payload={"from_status": old_status, "to_status": link.status, "ended_reason": link.ended_reason},
+            )
+            changed += 1
+
+    if changed:
+        await db.commit()
+    return changed
 
 
 def _log_coach_athlete_event(
@@ -106,106 +230,98 @@ async def create_link(
     coach_id: str,
     payload: CoachAthleteLinkCreate,
 ) -> CoachAthleteLinkResponse:
+    """Create a coaching request initiated strictly by the athlete (1:N cardinality)."""
     acting_user_id = coach_id
 
-    resolved_coach_id: str | None = None
-    resolved_athlete_id: str | None = None
-
-    if payload.athlete_id and payload.coach_id:
-        if acting_user_id == payload.coach_id:
-            resolved_coach_id = payload.coach_id
-            resolved_athlete_id = payload.athlete_id
-        elif acting_user_id == payload.athlete_id:
-            resolved_coach_id = payload.coach_id
-            resolved_athlete_id = payload.athlete_id
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Ambiguous coach/athlete assignment",
-            )
-    elif payload.athlete_id:
-        resolved_coach_id = acting_user_id
-        resolved_athlete_id = payload.athlete_id
-    elif payload.coach_id:
-        resolved_coach_id = payload.coach_id
-        resolved_athlete_id = acting_user_id
-    else:
+    if not payload.coach_id and not payload.athlete_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Either athlete_id or coach_id must be provided",
+            detail="coach_id must be provided",
         )
 
-    if resolved_coach_id is not None and resolved_coach_id == resolved_athlete_id:
+    if not payload.coach_id and payload.athlete_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only athlete can initiate a coaching request",
+        )
+
+    if payload.athlete_id and payload.athlete_id != acting_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only athlete can initiate a coaching request for themselves",
+        )
+
+    resolved_coach_id = payload.coach_id
+    resolved_athlete_id = acting_user_id
+
+    if resolved_coach_id == resolved_athlete_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Coach and athlete must be different users",
         )
 
-    stmt = select(CoachAthleteLink).where(
-        CoachAthleteLink.coach_id == resolved_coach_id,
+    now = _utcnow()
+    await expire_stale_links(db, athlete_id=resolved_athlete_id, now=now)
+
+    live_stmt = select(CoachAthleteLink).where(
         CoachAthleteLink.athlete_id == resolved_athlete_id,
+        CoachAthleteLink.status.in_(LIVE_LINK_STATUSES),
     )
-    res = await db.execute(stmt)
-    existing: CoachAthleteLink | None = res.scalar_one_or_none()
-    if existing and existing.status != CoachAthleteStatus.ended.value:
-        logger.info(
-            "crm_link_existing_returned",
-            link_id=existing.id,
-            coach_id=existing.coach_id,
-            athlete_id=existing.athlete_id,
-            status=existing.status,
-        )
-        return CoachAthleteLinkResponse.model_validate(existing)
-
-    initiated_by_coach = acting_user_id == resolved_coach_id
-    initiated_by_athlete = acting_user_id == resolved_athlete_id
-
-    if not initiated_by_coach and not initiated_by_athlete:
+    existing_live: CoachAthleteLink | None = (await db.execute(live_stmt)).scalar_one_or_none()
+    if existing_live is not None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Current user must match either coach or athlete",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Athlete already has an active or pending coaching relationship",
         )
 
-    if initiated_by_athlete:
-        if not resolved_coach_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Coach id is required",
-            )
-        profile = await _fetch_coach_profile(resolved_coach_id)
-        coaching = profile.get("coaching") or {}
-        if not coaching.get("enabled"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Coach is not available for coaching",
-            )
-
-    initial_status = CoachAthleteStatus.active if initiated_by_coach else CoachAthleteStatus.pending
+    profile = await _fetch_coach_profile(str(resolved_coach_id))
+    coaching = profile.get("coaching") or {}
+    if not coaching.get("enabled"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Coach is not available for coaching",
+        )
 
     note_value = payload.note.strip() if payload.note and payload.note.strip() else None
+    expires_at = now + timedelta(days=max(1, settings.LINK_PENDING_TTL_DAYS))
 
     link = CoachAthleteLink(
         coach_id=resolved_coach_id,
         athlete_id=resolved_athlete_id,
-        status=initial_status.value,
+        status=CoachAthleteStatus.pending.value,
         note=note_value,
+        expires_at=expires_at,
     )
     db.add(link)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Athlete already has an active or pending coaching relationship",
+        ) from exc
 
-    event_payload = {
-        "status": initial_status.value,
-        "initiated_by": "coach" if initiated_by_coach else "athlete",
-    }
     _log_coach_athlete_event(
         db=db,
         link_id=link.id,
         actor_id=acting_user_id,
         event_type="link_created",
-        payload=event_payload,
+        payload={
+            "status": CoachAthleteStatus.pending.value,
+            "initiated_by": "athlete",
+            "expires_at": expires_at.isoformat(),
+        },
     )
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Athlete already has an active or pending coaching relationship",
+        ) from exc
     await db.refresh(link)
     logger.info(
         "crm_link_created",
@@ -215,16 +331,6 @@ async def create_link(
         actor_id=acting_user_id,
         status=link.status,
     )
-    try:
-        if link.status == CoachAthleteStatus.active.value:
-            await _ensure_messaging_channel_for_link(db, link)
-    except Exception:
-        logger.exception(
-            "create_link: failed to create messaging channel | link_id=%s coach_id=%s athlete_id=%s",
-            link.id,
-            link.coach_id,
-            link.athlete_id,
-        )
     return CoachAthleteLinkResponse.model_validate(link)
 
 
@@ -374,6 +480,7 @@ async def list_athletes_for_coach(
     limit: int = 100,
     offset: int = 0,
 ) -> list[CoachAthleteLinkResponse]:
+    await expire_stale_links(db, coach_id=coach_id)
     stmt = select(CoachAthleteLink).where(CoachAthleteLink.coach_id == coach_id)
     if status_filter is not None:
         stmt = stmt.where(CoachAthleteLink.status == status_filter.value)
@@ -383,7 +490,7 @@ async def list_athletes_for_coach(
             .where(CoachAthleteLinkTag.tag_id.in_(tag_ids))
             .distinct()
         )
-    stmt = stmt.offset(offset).limit(limit)
+    stmt = stmt.order_by(CoachAthleteLink.created_at.desc(), CoachAthleteLink.id.desc()).offset(offset).limit(limit)
     res = await db.execute(stmt)
     links = res.scalars().all()
     return [CoachAthleteLinkResponse.model_validate(link) for link in links]
@@ -397,6 +504,7 @@ async def list_coaches_for_athlete(
     limit: int = 100,
     offset: int = 0,
 ) -> list[CoachAthleteLinkResponse]:
+    await expire_stale_links(db, athlete_id=athlete_id)
     stmt = select(CoachAthleteLink).where(CoachAthleteLink.athlete_id == athlete_id)
     if status_filter is not None:
         stmt = stmt.where(CoachAthleteLink.status == status_filter.value)
@@ -406,7 +514,7 @@ async def list_coaches_for_athlete(
             .where(CoachAthleteLinkTag.tag_id.in_(tag_ids))
             .distinct()
         )
-    stmt = stmt.offset(offset).limit(limit)
+    stmt = stmt.order_by(CoachAthleteLink.created_at.desc(), CoachAthleteLink.id.desc()).offset(offset).limit(limit)
     res = await db.execute(stmt)
     links = res.scalars().all()
     return [CoachAthleteLinkResponse.model_validate(link) for link in links]
@@ -607,7 +715,11 @@ async def update_link_status(
     acting_user_id: str,
     payload: CoachAthleteLinkStatusUpdate,
 ) -> CoachAthleteLinkResponse:
-    res = await db.execute(select(CoachAthleteLink).where(CoachAthleteLink.id == link_id))
+    """Enforce role-based state transitions on CoachAthleteLink; manual activation is forbidden."""
+    now = _utcnow()
+    await expire_stale_links(db, link_id=link_id, now=now)
+
+    res = await db.execute(select(CoachAthleteLink).where(CoachAthleteLink.id == link_id).with_for_update())
     link: CoachAthleteLink | None = res.scalar_one_or_none()
     if not link:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Link not found")
@@ -615,18 +727,87 @@ async def update_link_status(
     if acting_user_id not in {link.coach_id, link.athlete_id}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
+    is_coach = acting_user_id == link.coach_id
+    is_athlete = acting_user_id == link.athlete_id
     old_status = link.status
-    link.status = payload.status.value
-    if payload.status == CoachAthleteStatus.ended:
-        link.ended_at = datetime.utcnow()
-        link.ended_reason = payload.ended_reason
+    target = payload.status
 
-    event_payload = {
+    if target == CoachAthleteStatus.active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Manual activation is not allowed; link activates automatically after payment confirmation",
+        )
+    if target == CoachAthleteStatus.expired:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expired status is managed by the system",
+        )
+
+    if old_status == CoachAthleteStatus.pending.value:
+        if target == CoachAthleteStatus.accepted:
+            if not is_coach:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only coach can accept a request")
+            link.status = CoachAthleteStatus.accepted.value
+            link.accepted_at = now
+            link.expires_at = now + timedelta(hours=max(1, settings.LINK_ACCEPTED_TTL_HOURS))
+        elif target == CoachAthleteStatus.declined:
+            if not is_coach:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only coach can decline a request")
+            link.status = CoachAthleteStatus.declined.value
+            link.ended_at = now
+            link.expires_at = None
+            link.ended_reason = payload.ended_reason or "declined_by_coach"
+        elif target == CoachAthleteStatus.cancelled:
+            if not is_athlete:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only athlete can cancel a pending request",
+                )
+            link.status = CoachAthleteStatus.cancelled.value
+            link.ended_at = now
+            link.expires_at = None
+            link.ended_reason = payload.ended_reason or "cancelled_by_athlete"
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Invalid transition from '{old_status}' to '{target.value}'",
+            )
+    elif old_status == CoachAthleteStatus.accepted.value:
+        if target == CoachAthleteStatus.cancelled:
+            link.status = CoachAthleteStatus.cancelled.value
+            link.ended_at = now
+            link.expires_at = None
+            link.ended_reason = payload.ended_reason or ("cancelled_by_coach" if is_coach else "cancelled_by_athlete")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Invalid transition from '{old_status}' to '{target.value}'",
+            )
+    elif old_status == CoachAthleteStatus.active.value:
+        if target == CoachAthleteStatus.ended:
+            link.status = CoachAthleteStatus.ended.value
+            link.ended_at = now
+            link.expires_at = None
+            link.ended_reason = payload.ended_reason or ("ended_by_coach" if is_coach else "ended_by_athlete")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Invalid transition from '{old_status}' to '{target.value}'",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot transition link from terminal status '{old_status}'",
+        )
+
+    event_payload: dict[str, object] = {
         "from_status": old_status,
         "to_status": link.status,
     }
-    if payload.ended_reason:
-        event_payload["ended_reason"] = payload.ended_reason
+    if link.ended_reason:
+        event_payload["ended_reason"] = link.ended_reason
+    if link.expires_at:
+        event_payload["expires_at"] = link.expires_at.isoformat()
     _log_coach_athlete_event(
         db=db,
         link_id=link.id,
@@ -637,17 +818,12 @@ async def update_link_status(
 
     await db.commit()
     await db.refresh(link)
-    try:
-        if link.status == CoachAthleteStatus.active.value:
-            await _ensure_messaging_channel_for_link(db, link)
-    except Exception:
-        logger.exception(
-            "update_link_status: failed to ensure messaging channel | link_id=%s coach_id=%s athlete_id=%s",
-            link.id,
-            link.coach_id,
-            link.athlete_id,
-        )
     return CoachAthleteLinkResponse.model_validate(link)
+
+
+async def ensure_messaging_channel_for_link(db: AsyncSession, link: CoachAthleteLink) -> None:
+    """Attach or reuse the unified direct messaging channel for an active coach-athlete link."""
+    await _ensure_messaging_channel_for_link(db, link)
 
 
 async def _ensure_messaging_channel_for_link(db: AsyncSession, link: CoachAthleteLink) -> None:

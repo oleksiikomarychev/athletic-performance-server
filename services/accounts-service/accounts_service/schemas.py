@@ -12,6 +12,7 @@ class SettingsResponse(BaseModel):
     locale: str
     timezone: str | None = None
     notifications_enabled: bool
+    training_data_public: bool = True
     created_at: datetime
     updated_at: datetime
 
@@ -23,7 +24,7 @@ class CoachingRatePlan(BaseModel):
 
 
 class CoachingProfileResponse(BaseModel):
-    """Coaching profile details for athlete marketplace."""
+    """Owner coaching profile details."""
 
     enabled: bool
     tagline: str | None = None
@@ -31,9 +32,63 @@ class CoachingProfileResponse(BaseModel):
     specializations: list[str] = Field(default_factory=list)
     languages: list[str] = Field(default_factory=list)
     rate_plan: CoachingRatePlan | None = None
+    rate_currency: str = "USD"
+    billing_ready: bool = False
+    average_rating: float | None = None
+    review_count: int = 0
     stripe_connect_account_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class PublicCoachingProfileResponse(BaseModel):
+    """Public coaching profile projection without internal payout IDs."""
+
+    enabled: bool
+    tagline: str | None = None
+    description: str | None = None
+    specializations: list[str] = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)
+    rate_plan: CoachingRatePlan | None = None
+    rate_currency: str = "USD"
+    billing_ready: bool = False
+    average_rating: float | None = None
+    review_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicSettingsProjection(BaseModel):
+    """Minimal privacy flags exposed on public profile projection."""
+
+    training_data_public: bool = True
+
+
+class PublicProfileResponse(BaseModel):
+    """Public profile projection excluding private anthropometrics and payout IDs."""
+
+    user_id: str
+    display_name: str | None = None
+    bio: str | None = None
+    photo_url: str | None = None
+    is_public: bool
+    last_active_at: datetime | None = None
+    created_at: datetime
+    settings: PublicSettingsProjection
+    coaching: PublicCoachingProfileResponse | None = None
+
+
+class InternalBillingCoachingResponse(BaseModel):
+    enabled: bool
+    rate_plan: CoachingRatePlan | None = None
+    rate_currency: str = "USD"
+    stripe_connect_account_id: str | None = None
+
+
+class InternalBillingProfileResponse(BaseModel):
+    user_id: str
+    is_public: bool
+    coaching: InternalBillingCoachingResponse | None = None
 
 
 class CoachingEligibilityResponse(BaseModel):
@@ -80,11 +135,41 @@ class UserSummaryResponse(BaseModel):
     created_at: datetime
     last_active_at: datetime | None = None
     coaching_enabled: bool | None = None
+    tagline: str | None = None
     average_rating: float | None = None
     review_count: int | None = None
     specializations: list[str] = Field(default_factory=list)
     languages: list[str] = Field(default_factory=list)
     rate_amount_minor: int | None = None
+    rate_currency: str = "USD"
+
+
+class FacetItem(BaseModel):
+    value: str
+    count: int
+
+
+class CoachCatalogItem(BaseModel):
+    user_id: str
+    display_name: str | None = None
+    photo_url: str | None = None
+    tagline: str | None = None
+    specializations: list[str] = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)
+    rate_amount_minor: int
+    rate_currency: str = "USD"
+    billing_ready: bool = False
+    average_rating: float | None = None
+    review_count: int = 0
+    last_active_at: datetime | None = None
+
+
+class CoachCatalogResponse(BaseModel):
+    items: list[CoachCatalogItem] = Field(default_factory=list)
+    total: int
+    offset: int
+    limit: int
+    facets: dict[str, list[FacetItem]] = Field(default_factory=dict)
 
 
 class CoachingRatePlanUpdate(BaseModel):
@@ -129,6 +214,7 @@ class SettingsUpdateRequest(BaseModel):
     locale: str | None = None
     timezone: str | None = None
     notifications_enabled: bool | None = None
+    training_data_public: bool | None = None
 
 
 class CoachingRatingUpdate(BaseModel):

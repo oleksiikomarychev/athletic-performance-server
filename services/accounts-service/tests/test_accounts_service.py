@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 # --- 1. Settings & Config Tests ---
 
+
 def test_settings_initialization():
     """Verify Settings loads properly with default values."""
     s = Settings()
@@ -34,6 +35,7 @@ def test_settings_initialization():
 
 
 # --- 2. Schemas & Models Tests ---
+
 
 def test_unit_system_enum():
     """Verify UnitSystem StrEnum values."""
@@ -70,6 +72,7 @@ def test_schema_validations():
 
 
 # --- 3. Profile Service Helper Tests ---
+
 
 def test_parse_unit_system():
     """Verify parsing and validation of unit system strings."""
@@ -178,6 +181,7 @@ async def test_ensure_coaching_profile_missing_user():
 
 # --- 4. Users Service Logic Tests ---
 
+
 @pytest.mark.asyncio
 async def test_users_service_list_users_queries():
     """Verify list_users builds query without duplicate join when sorting by rating."""
@@ -209,6 +213,7 @@ async def test_users_service_get_users_by_ids_empty():
 
 
 # --- 5. HTTP Endpoints Tests (FastAPI TestClient) ---
+
 
 @pytest.fixture
 def test_client():
@@ -297,42 +302,264 @@ def test_update_profile_me_empty_display_name(test_client):
 
 
 def test_get_and_patch_settings(test_client):
-    """Verify GET and PATCH /profile/settings."""
+    """Verify GET and PATCH /profile/settings including training_data_public."""
     client, _, _, settings_obj = test_client
-    # GET settings
+    # GET settings (default training_data_public is True)
     resp = client.get("/profile/settings")
     assert resp.status_code == 200
     assert resp.json()["unit_system"] == "metric"
+    assert resp.json()["training_data_public"] is True
 
-    # PATCH settings
+    # PATCH settings: hide training data
     resp2 = client.patch(
         "/profile/settings",
-        json={"unit_system": "imperial", "locale": "uk", "notifications_enabled": False},
+        json={
+            "unit_system": "imperial",
+            "locale": "uk",
+            "notifications_enabled": False,
+            "training_data_public": False,
+        },
     )
     assert resp2.status_code == 200
     data = resp2.json()
     assert data["unit_system"] == "imperial"
     assert data["locale"] == "uk"
     assert data["notifications_enabled"] is False
+    assert data["training_data_public"] is False
+
+    # Partial PATCH without training_data_public must NOT reset it to True
+    resp3 = client.patch("/profile/settings", json={"locale": "en"})
+    assert resp3.status_code == 200
+    assert resp3.json()["locale"] == "en"
+    assert resp3.json()["training_data_public"] is False
 
 
 def test_get_profile_by_id(test_client):
-    """Verify GET /profile/{user_id}."""
-    client, _, _, _ = test_client
+    """Verify GET /profile/{user_id} returns public projection without private fields and 404 for missing users."""
+    client, mock_db, sample_profile, sample_settings = test_client
+    now = datetime.now(UTC)
+    coaching = UserCoachingProfile(
+        user_id="test_user_id",
+        enabled=True,
+        tagline="Strength Coach",
+        description="Powerlifting",
+        specializations=["powerlifting"],
+        languages=["en"],
+        rate_amount_minor=5000,
+        stripe_connect_account_id="acct_secret_123",
+        average_rating=4.9,
+        review_count=18,
+        created_at=now,
+        updated_at=now,
+    )
+    mock_db.get.side_effect = lambda model, uid: (
+        None
+        if uid == "missing_user"
+        else (sample_profile if model == UserProfile else (sample_settings if model == UserSettings else coaching))
+    )
+
     resp = client.get("/profile/test_user_id")
     assert resp.status_code == 200
-    assert resp.json()["user_id"] == "test_user_id"
+    data = resp.json()
+    assert data["user_id"] == "test_user_id"
+    assert "bodyweight_kg" not in data
+    assert "age" not in data
+    assert "sex" not in data
+    assert data["settings"] == {"training_data_public": True}
+    assert data["coaching"]["average_rating"] == 4.9
+    assert data["coaching"]["review_count"] == 18
+    assert data["coaching"]["billing_ready"] is True
+    assert "stripe_connect_account_id" not in data["coaching"]
+
+    # Missing user must return 404 without creating a row
+    mock_db.add.reset_mock()
+    resp_missing = client.get("/profile/missing_user")
+    assert resp_missing.status_code == 404
+    assert not mock_db.add.called
+
+
+def test_internal_profile_billing_secret_guard(test_client):
+    """Verify GET /internal/profile/{user_id}/billing requires X-Internal-Secret."""
+    client, mock_db, sample_profile, sample_settings = test_client
+    now = datetime.now(UTC)
+    coaching = UserCoachingProfile(
+        user_id="test_user_id",
+        enabled=True,
+        rate_amount_minor=5000,
+        stripe_connect_account_id="acct_secret_123",
+        created_at=now,
+        updated_at=now,
+    )
+    mock_db.get.side_effect = lambda model, uid: (
+        sample_profile if model == UserProfile else (sample_settings if model == UserSettings else coaching)
+    )
+
+    with patch.object(settings, "INTERNAL_GATEWAY_SECRET", "top-secret"):
+        assert client.get("/internal/profile/test_user_id/billing").status_code == 403
+        assert (
+            client.get("/internal/profile/test_user_id/billing", headers={"X-Internal-Secret": "wrong"}).status_code
+            == 403
+        )
+        ok = client.get("/internal/profile/test_user_id/billing", headers={"X-Internal-Secret": "top-secret"})
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["coaching"]["stripe_connect_account_id"] == "acct_secret_123"
+        assert body["coaching"]["rate_plan"]["amount_minor"] == 5000
+        assert body["coaching"]["rate_currency"] == "USD"
+
+
+def test_update_coaching_profile_validation_and_normalization(test_client):
+    """Verify PATCH /profile/me/coaching normalizes tags and enforces listing requirements."""
+    client, mock_db, sample_profile, sample_settings = test_client
+    now = datetime.now(UTC)
+    coaching = UserCoachingProfile(
+        user_id="test_user_id",
+        enabled=False,
+        specializations=[],
+        languages=[],
+        created_at=now,
+        updated_at=now,
+    )
+    mock_db.get.side_effect = lambda model, uid: (
+        sample_profile if model == UserProfile else (sample_settings if model == UserSettings else coaching)
+    )
+
+    # Enabling without required fields -> 422
+    r_incomplete = client.patch("/profile/me/coaching", json={"enabled": True})
+    assert r_incomplete.status_code == 422
+    assert coaching.enabled is False
+
+    # Enabling when profile is private -> 409
+    sample_profile.is_public = False
+    r_priv = client.patch(
+        "/profile/me/coaching",
+        json={
+            "enabled": True,
+            "tagline": "Coach",
+            "specializations": ["Powerlifting", " powerlifting "],
+            "languages": ["EN", "uk"],
+            "rate_plan": {"amount_minor": 4900},
+        },
+    )
+    assert r_priv.status_code == 409
+    assert coaching.specializations == ["powerlifting"]
+    assert coaching.languages == ["en", "uk"]
+
+    # Enabling when public + plans-service eligible -> 200
+    sample_profile.is_public = True
+    mock_http = AsyncMock()
+    mock_http.__aenter__.return_value = mock_http
+    mock_http.get_json.return_value = {
+        "eligible": True,
+        "threshold": 0,
+        "max_unique_adopters": 0,
+        "best_root_plan_id": None,
+    }
+    with (
+        patch.object(settings, "PLANS_SERVICE_URL", "http://plans.test"),
+        patch("accounts_service.routers.profile.ServiceClient", return_value=mock_http),
+    ):
+        r_ok = client.patch("/profile/me/coaching", json={"enabled": True})
+        assert r_ok.status_code == 200
+        assert coaching.enabled is True
+
+    # Disabling preserves profile fields
+    r_off = client.patch("/profile/me/coaching", json={"enabled": False})
+    assert r_off.status_code == 200
+    assert coaching.enabled is False
+    assert coaching.tagline == "Coach"
+
+
+@pytest.mark.asyncio
+async def test_coaches_catalog_bayesian_ranking_and_facets():
+    """Verify Bayesian rating prevents 1x5.0 from outranking 20x4.9, and facets/search work."""
+    now = datetime.now(UTC)
+    c_one_review = UserProfile(
+        user_id="coach_one",
+        display_name="One Review Coach",
+        is_public=True,
+        last_active_at=now,
+        created_at=now,
+        updated_at=now,
+        coaching=UserCoachingProfile(
+            user_id="coach_one",
+            enabled=True,
+            tagline="Strength",
+            specializations=["powerlifting"],
+            languages=["en"],
+            rate_amount_minor=5000,
+            average_rating=5.0,
+            review_count=1,
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    c_twenty_reviews = UserProfile(
+        user_id="coach_twenty",
+        display_name="Proven Coach",
+        is_public=True,
+        last_active_at=now,
+        created_at=now,
+        updated_at=now,
+        coaching=UserCoachingProfile(
+            user_id="coach_twenty",
+            enabled=True,
+            tagline="Hypertrophy and Strength",
+            specializations=["powerlifting", "hypertrophy"],
+            languages=["en", "uk"],
+            rate_amount_minor=7500,
+            average_rating=4.9,
+            review_count=20,
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+
+    mock_db = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.scalars.return_value.unique.return_value.all.return_value = [c_one_review, c_twenty_reviews]
+    mock_db.execute.return_value = mock_result
+
+    resp_rating = await users_service.search_coaches_catalog(
+        mock_db, specializations=["POWERLIFTING"], sort_by="rating", now=now
+    )
+    assert resp_rating.total == 2
+    assert [i.user_id for i in resp_rating.items] == ["coach_twenty", "coach_one"]
+    assert resp_rating.items[0].rate_currency == "USD"
+    assert {f.value: f.count for f in resp_rating.facets["specializations"]} == {
+        "powerlifting": 2,
+        "hypertrophy": 1,
+    }
+
+    resp_rec = await users_service.search_coaches_catalog(mock_db, sort_by="recommended", now=now)
+    assert [i.user_id for i in resp_rec.items] == ["coach_twenty", "coach_one"]
 
 
 def test_update_coaching_rating_crm(test_client):
-    """Verify internal PATCH /profile/{user_id}/coaching called by CRM service."""
+    """Verify internal PATCH /profile/{user_id}/coaching requires X-Internal-Secret."""
     client, mock_db, _, _ = test_client
-    resp = client.patch(
-        "/profile/test_user_id/coaching",
-        json={"average_rating": 4.8, "review_count": 12},
-    )
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    with patch.object(settings, "INTERNAL_GATEWAY_SECRET", "crm-secret"):
+        # Missing or wrong secret -> 403
+        assert (
+            client.patch("/profile/test_user_id/coaching", json={"average_rating": 4.8, "review_count": 12}).status_code
+            == 403
+        )
+        assert (
+            client.patch(
+                "/profile/test_user_id/coaching",
+                json={"average_rating": 4.8, "review_count": 12},
+                headers={"X-Internal-Secret": "wrong"},
+            ).status_code
+            == 403
+        )
+        # Valid secret -> 200
+        resp = client.patch(
+            "/profile/test_user_id/coaching",
+            json={"average_rating": 4.8, "review_count": 12},
+            headers={"X-Internal-Secret": "crm-secret"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok"}
 
 
 def test_users_endpoints(test_client):
@@ -435,6 +662,7 @@ def test_internal_purge_endpoint(test_client):
 
 # --- 6. gRPC Servicer Tests ---
 
+
 @pytest.mark.asyncio
 async def test_grpc_get_profile():
     """Verify gRPC GetProfile endpoint."""
@@ -470,9 +698,7 @@ async def test_grpc_get_profile():
         patch("accounts_service.grpc_server.ensure_profile_and_settings", new_callable=AsyncMock) as mock_ensure,
     ):
         mock_ensure.return_value = data
-        req_valid = accounts_pb2.GetProfileRequest(
-            user_context=common_pb2.UserContext(user_id="grpc_user")
-        )
+        req_valid = accounts_pb2.GetProfileRequest(user_context=common_pb2.UserContext(user_id="grpc_user"))
         res_valid = await servicer.GetProfile(req_valid, context)
         assert res_valid.profile.user_id == "grpc_user"
         assert res_valid.profile.name == "GRPC User"
