@@ -4,6 +4,7 @@
 
 | Path | Responsibility |
 | --- | --- |
+| `nginx/` | Optional local reverse-proxy edge (`http://localhost:${NGINX_PORT:-8080}`): routes REST API (`gateway`), WebSockets (`agent-service`, `messaging-service`), media cache, and read-only `/media/` RustFS bucket; leaves direct `gateway:8000` intact |
 | `gateway/` | HTTP entry point for the client; proxies requests to services |
 | `services/` | Accounts, exercises, plans, workouts, strength calculations, CRM, and agent services |
 | `social-service/`, `messaging-service/`, `webhook-dispatcher/` | Social data, messaging, and webhook delivery |

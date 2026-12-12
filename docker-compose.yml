@@ -297,6 +297,41 @@ services:
     networks:
       - workout-net
 
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: nginx
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    environment:
+      NGINX_DNS_RESOLVER: ${NGINX_DNS_RESOLVER:-127.0.0.11}
+      NGINX_DNS_VALID: ${NGINX_DNS_VALID:-30s}
+      NGINX_CLIENT_MAX_BODY_SIZE: ${NGINX_CLIENT_MAX_BODY_SIZE:-30m}
+      NGINX_PLANS_APPLY_READ_TIMEOUT: ${NGINX_PLANS_APPLY_READ_TIMEOUT:-190s}
+      NGINX_EXERCISE_MEDIA_CACHE_TTL: ${NGINX_EXERCISE_MEDIA_CACHE_TTL:-10m}
+      NGINX_API_RATE_LIMIT: ${NGINX_API_RATE_LIMIT:-20r/s}
+      NGINX_API_RATE_BURST: ${NGINX_API_RATE_BURST:-60}
+      NGINX_GATEWAY_UPSTREAM: ${NGINX_GATEWAY_UPSTREAM:-http://gateway:8000}
+      NGINX_AGENT_UPSTREAM: ${NGINX_AGENT_UPSTREAM:-http://agent-service:8006}
+      NGINX_MESSAGING_UPSTREAM: ${NGINX_MESSAGING_UPSTREAM:-http://messaging-service:8002}
+      NGINX_RUSTFS_UPSTREAM: ${NGINX_RUSTFS_UPSTREAM:-http://rustfs:9000}
+      MEDIA_S3_BUCKET: ${MEDIA_S3_BUCKET:-workout-media}
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/includes:/etc/nginx/includes:ro
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - nginx_cache:/var/cache/nginx
+    depends_on:
+      - gateway
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - workout-net
+
   user-max-service:
     build:
       context: .
@@ -901,6 +936,7 @@ volumes:
   rustfs_data:
   clickhouse_langfuse_data:
   clickhouse_langfuse_logs:
+  nginx_cache:
 
 networks:
   workout-net:
