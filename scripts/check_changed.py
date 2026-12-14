@@ -40,6 +40,24 @@ COMMANDS = {
         "-q",
         "--tb=short",
     ],
+    "social": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='social-service'); "
+        "py = '.venv/bin/python' if os.path.exists('.venv/bin/python') else sys.executable; "
+        "sys.exit(subprocess.call([py, '-m', 'pytest', "
+        "'social-service/test_post_mutations.py', 'social-service/test_posts_api.py', "
+        "'social-service/test_comments_reactions.py', 'social-service/test_feed.py', "
+        "'social-service/test_subscriptions.py', '-q', '--tb=short'], env=env))",
+    ],
+    "tg-bot": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='tg_bot'); "
+        "py = '.venv/bin/python' if os.path.exists('.venv/bin/python') else sys.executable; "
+        "sys.exit(subprocess.call([py, '-m', 'pytest', "
+        "'tg_bot/tests/test_api_integration.py', '-q', '--tb=short'], env=env))",
+    ],
 }
 RUNTIME_ROOTS = (
     "services/",
@@ -154,6 +172,10 @@ def select_checks(paths):
             selected.add("agent")
         elif p.startswith(("services/crm-service/", "messaging-service/")):
             selected.add("coaching-contracts")
+        elif p in {"social-service/posts.py", "social-service/test_post_mutations.py"}:
+            selected.add("social")
+        elif p.startswith("tg_bot/"):
+            selected.add("tg-bot")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):
             selected.add("plan-contracts")
         elif p.startswith("services/exercises-service/"):

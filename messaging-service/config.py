@@ -24,9 +24,12 @@ class Settings(BaseSettings):
     # Webhook
     webhook_hmac_secret: str = "change-me-in-production"
 
-    # WebSocket
+    # WebSocket & Auth
     ws_heartbeat_timeout: int = 60  # seconds
     ws_max_message_size: int = 65536  # 64KB
+    firebase_project_id: str | None = None
+    internal_gateway_secret: str | None = None
+    ws_allow_unverified_user_id: bool = False
 
     # Presence and Typing
     typing_ttl: int = 5  # seconds

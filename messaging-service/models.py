@@ -6,7 +6,18 @@ from datetime import datetime
 from uuid import uuid4
 
 from database import Base
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import relationship
 
@@ -186,3 +197,24 @@ class WebhookSubscription(Base):
             f"<WebhookSubscription(id={self.id}, service={self.service}, "
             f"target_url={self.target_url}, active={self.active})>"
         )
+
+
+class DevicePushToken(Base):
+    """Device push token model scoped to a user principal."""
+
+    __tablename__ = "device_push_tokens"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    token = Column(String(512), nullable=False)
+    platform = Column(String(32), nullable=False)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "token", name="uq_device_push_tokens_user_token"),
+        CheckConstraint("platform IN ('ios', 'android', 'web')", name="device_push_tokens_platform_check"),
+        Index("idx_device_push_tokens_user_updated", "user_id", "updated_at"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<DevicePushToken(id={self.id}, user_id={self.user_id}, platform={self.platform})>"
