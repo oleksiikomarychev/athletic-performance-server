@@ -1,4 +1,4 @@
-"""HTTP delivery for webhooks with HMAC signing."""
+"""HTTP delivery for webhooks with HMAC signing and SSRF protection."""
 
 from __future__ import annotations
 
@@ -12,8 +12,16 @@ from uuid import uuid4
 import httpx
 from config import settings
 from models import WebhookSubscription
+from ssrf_validator import (
+    SSRFValidationError,
+    create_ssrf_safe_async_client,
+    read_response_capped,
+    resolve_and_validate_webhook_url,
+)
 
 logger = logging.getLogger(__name__)
+
+BLOCKED_TARGET_ERROR = "Blocked target URL"
 
 
 class DeliveryResult(NamedTuple):
@@ -26,14 +34,11 @@ class DeliveryResult(NamedTuple):
 
 
 class WebhookDelivery:
-    """Handles HTTP delivery of webhooks with HMAC signing."""
+    """Handles HTTP delivery of webhooks with HMAC signing and SSRF protection."""
 
     def __init__(self) -> None:
-        """Initialize HTTP client for webhook delivery."""
-        self.http_client = httpx.AsyncClient(
-            timeout=settings.delivery_timeout,
-            follow_redirects=False,
-        )
+        """Initialize SSRF-safe HTTP client for webhook delivery."""
+        self.http_client = create_ssrf_safe_async_client(timeout=settings.delivery_timeout)
 
     async def close(self) -> None:
         """Close HTTP client."""
@@ -54,9 +59,21 @@ class WebhookDelivery:
         retry_count: int = 0,
         delivery_id: str | None = None,
     ) -> DeliveryResult:
-        """Deliver webhook to target URL with HMAC signature."""
+        """Deliver webhook to target URL with HMAC signature and SSRF validation."""
         if delivery_id is None:
             delivery_id = str(uuid4())
+
+        # Validate target URL and DNS resolution right before connecting (guards against DNS rebinding)
+        try:
+            await resolve_and_validate_webhook_url(subscription.target_url)
+        except SSRFValidationError as exc:
+            logger.warning(
+                "Blocked SSRF webhook delivery to %s (delivery_id=%s): %s",
+                subscription.target_url,
+                delivery_id,
+                exc,
+            )
+            return DeliveryResult(False, None, BLOCKED_TARGET_ERROR, delivery_id)
 
         # Serialize payload safely
         payload_bytes = json.dumps(payload, default=str).encode("utf-8")
@@ -82,13 +99,14 @@ class WebhookDelivery:
                 retry_count,
             )
 
-            response = await self.http_client.post(
+            async with self.http_client.stream(
+                "POST",
                 subscription.target_url,
                 content=payload_bytes,
                 headers=headers,
-            )
-
-            status_code = response.status_code
+            ) as response:
+                await read_response_capped(response)
+                status_code = response.status_code
 
             if 200 <= status_code < 300:
                 logger.info(
@@ -97,6 +115,14 @@ class WebhookDelivery:
                     status_code,
                 )
                 return DeliveryResult(True, status_code, None, delivery_id)
+
+            if 300 <= status_code < 400:
+                logger.warning(
+                    "Redirect rejected from %s (status=%d)",
+                    subscription.target_url,
+                    status_code,
+                )
+                return DeliveryResult(False, status_code, f"Redirect not allowed: {status_code}", delivery_id)
 
             if 400 <= status_code < 500:
                 if status_code == 429:
@@ -116,6 +142,9 @@ class WebhookDelivery:
             )
             return DeliveryResult(False, status_code, f"Server error: {status_code}", delivery_id)
 
+        except SSRFValidationError as exc:
+            logger.warning("SSRF blocked during connection to %s: %s", subscription.target_url, exc)
+            return DeliveryResult(False, None, BLOCKED_TARGET_ERROR, delivery_id)
         except httpx.TimeoutException as e:
             logger.warning("Timeout delivering webhook to %s: %s", subscription.target_url, e)
             return DeliveryResult(False, None, "Timeout", delivery_id)
@@ -133,6 +162,10 @@ class WebhookDelivery:
 
     def should_retry(self, status_code: int | None, error_message: str | None) -> bool:
         """Determine if a failed delivery attempt should be retried."""
+        if error_message == BLOCKED_TARGET_ERROR:
+            logger.debug("Will NOT retry SSRF-blocked target URL")
+            return False
+
         # Retry on network errors and timeouts
         if status_code is None:
             logger.debug("Will retry due to network error: %s", error_message)
@@ -148,9 +181,9 @@ class WebhookDelivery:
             logger.debug("Will retry due to rate limiting: 429")
             return True
 
-        # Don't retry on client errors (4xx except 429)
-        if 400 <= status_code < 500:
-            logger.debug("Will NOT retry due to client error: %d", status_code)
+        # Don't retry on redirects (3xx) or client errors (4xx except 429)
+        if 300 <= status_code < 500:
+            logger.debug("Will NOT retry due to non-retryable status: %d", status_code)
             return False
 
         # Default for any unexpected status code

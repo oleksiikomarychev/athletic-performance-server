@@ -45,27 +45,74 @@ sqlalchemy.url = "${DATABASE_URL}"
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-exclude = [
-    ".git",
-    ".ruff_cache",
-    ".mypy_cache",
-    ".pytest_cache",
-    "build",
-    "dist",
+extend-exclude = [
     "grafana",
     "docs",
+    "proto/python",
     "**/proto_gen/**",
+    "**/*_pb2.py",
+    "**/*_pb2_grpc.py",
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
-ignore = []
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "ASYNC",
+    "FAST",
+    "RUF",
+    "C4",
+    "PIE",
+    "SIM",
+]
+ignore = [
+    "E501",    # контролируется ruff-format
+    "RUF001",  # кириллица в строках
+    "RUF002",  # кириллица в docstring
+    "RUF003",  # кириллица в комментариях
+    "FAST002", # проект использует Depends(...) по умолчанию без Annotated
+    "B904",    # raise HTTPException(...) внутри except без from exc
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "fastapi.Path",
+    "fastapi.Body",
+    "fastapi.Header",
+    "fastapi.Cookie",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Security",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "backend_common",
+    "gateway_app",
+    "accounts_service",
+    "agent_service",
+    "crm_service",
+    "exercises_service",
+    "plans_service",
+    "rpe_service",
+    "user_max_service",
+    "workouts_service",
+    "bot",
+]
 
 [tool.ruff.lint.per-file-ignores]
-"**/alembic/versions/*.py" = ["E501", "F401", "F841"]
-"services/workouts-service/workouts_service/schemas/__init__.py" = ["F401"]
-"services/plans-service/plans_service/models/__init__.py" = ["F401"]
-"services/plans-service/plans_service/schemas/__init__.py" = ["F401"]
+"**/alembic/versions/*.py" = ["F401", "F841", "I001"]
+"**/alembic/env.py" = ["F401", "E402"]
+"**/__init__.py" = ["F401"]
+"gateway/gateway_app/grpc_clients.py" = ["E402"]
+"**/tests/**/*.py" = ["B017"]
+"**/test_*.py" = ["B017"]
 
 [tool.uv.workspace]
 members = [

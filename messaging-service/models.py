@@ -179,6 +179,7 @@ class WebhookSubscription(Base):
     __tablename__ = "webhook_subscriptions"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id = Column(String(255), nullable=True)
     service = Column(String(50), nullable=False)  # "social" or "messaging"
     target_url = Column(String(2048), nullable=False)
     secret = Column(String(255), nullable=False)  # For HMAC signing
@@ -190,7 +191,15 @@ class WebhookSubscription(Base):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Indexes
-    __table_args__ = (Index("idx_webhook_subscriptions_active", "active", "service"),)
+    __table_args__ = (
+        Index("idx_webhook_subscriptions_active", "active", "service"),
+        Index("idx_webhook_subscriptions_owner_id", "owner_id"),
+    )
+
+    @property
+    def has_secret(self) -> bool:
+        """Whether this subscription has an HMAC signing secret configured."""
+        return bool(self.secret)
 
     def __repr__(self) -> str:
         return (

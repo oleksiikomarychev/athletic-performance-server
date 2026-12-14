@@ -3,23 +3,19 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-import accounts_pb2 as accounts_pb2
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from gateway_app import main as gateway_main  # type: ignore
 from gateway_app import schemas
 from gateway_app.http_client import ServiceClient
+from gateway_app.security import get_authenticated_uid, validate_path_segment, validate_proxy_path
 
 analytics_router = APIRouter(prefix="/api/v1")
 
 
 def _get_requester_uid(request: Request) -> str:
-    user = getattr(request.state, "user", None)
-    requester_uid = (user or {}).get("uid") if isinstance(user, dict) else None
-    if not requester_uid:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    return str(requester_uid)
+    return get_authenticated_uid(request)
 
 
 async def _ensure_public_training_access(requester_uid: str, target_uid: str) -> None:
@@ -48,7 +44,7 @@ async def _proxy_public_readonly_get(
     headers = dict(gateway_main._forward_headers(request))
     headers["X-User-Id"] = target_uid
     target_url = f"{service_url.rstrip('/')}/{path.lstrip('/')}"
-    async with ServiceClient(timeout=30.0) as client:
+    async with ServiceClient(timeout=30.0, follow_redirects=False) as client:
         resp = await client.get(target_url, headers=headers, params=params, user_id=target_uid)
     if not resp.success:
         status_code = resp.status_code or 502
@@ -74,7 +70,7 @@ async def get_profile_aggregates(
     grid_end - timedelta(days=weeks * 7 - 1)
 
     requester_uid = _get_requester_uid(request)
-    target_uid = user_id or requester_uid
+    target_uid = validate_path_segment(user_id) if user_id else requester_uid
 
     await _ensure_public_training_access(requester_uid, target_uid)
 
@@ -92,7 +88,7 @@ async def get_profile_aggregates(
     headers_for_analytics["X-User-Id"] = target_uid
     params = {"weeks": weeks, "limit": limit}
 
-    async with ServiceClient(timeout=45.0) as client:
+    async with ServiceClient(timeout=45.0, follow_redirects=False) as client:
         resp = await client.get(
             analytics_url,
             headers=headers_for_analytics,
@@ -192,14 +188,15 @@ async def proxy_update_profile_settings(request: Request) -> Response:
 
 @analytics_router.get("/profile/{user_id}/active-plan")
 async def get_public_user_active_plan(user_id: str, request: Request) -> Response:
+    safe_user_id = validate_path_segment(user_id)
     requester_uid = _get_requester_uid(request)
-    await _ensure_public_training_access(requester_uid, user_id)
+    await _ensure_public_training_access(requester_uid, safe_user_id)
     return await _proxy_public_readonly_get(
         request,
         service_url=gateway_main.PLANS_SERVICE_URL,
         service_name="plans-service",
         path="/plans/applied-plans/active",
-        target_uid=user_id,
+        target_uid=safe_user_id,
     )
 
 
@@ -212,8 +209,9 @@ async def get_public_user_workouts(
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int | None = Query(default=None, ge=0),
 ) -> Response:
+    safe_user_id = validate_path_segment(user_id)
     requester_uid = _get_requester_uid(request)
-    await _ensure_public_training_access(requester_uid, user_id)
+    await _ensure_public_training_access(requester_uid, safe_user_id)
     params: dict[str, Any] = {}
     if applied_plan_id is not None:
         params["applied_plan_id"] = applied_plan_id
@@ -228,28 +226,31 @@ async def get_public_user_workouts(
         service_url=gateway_main.WORKOUTS_SERVICE_URL,
         service_name="workouts-service",
         path="/workouts/",
-        target_uid=user_id,
+        target_uid=safe_user_id,
         params=params or None,
     )
 
 
 @analytics_router.get("/profile/{user_id}/workouts/{workout_id}")
 async def get_public_user_workout_detail(user_id: str, workout_id: int, request: Request) -> Response:
+    safe_user_id = validate_path_segment(user_id)
     requester_uid = _get_requester_uid(request)
-    await _ensure_public_training_access(requester_uid, user_id)
+    await _ensure_public_training_access(requester_uid, safe_user_id)
     return await _proxy_public_readonly_get(
         request,
         service_url=gateway_main.WORKOUTS_SERVICE_URL,
         service_name="workouts-service",
         path=f"/workouts/{workout_id}",
-        target_uid=user_id,
+        target_uid=safe_user_id,
     )
 
 
 @analytics_router.get("/profile/{user_id}")
 async def proxy_profile_by_id(user_id: str, request: Request) -> Response:
+    safe_user_id = validate_path_segment(user_id)
+    target_path = validate_proxy_path(safe_user_id, "/profile")
     headers = gateway_main._forward_headers(request)
-    target_url = f"{gateway_main.ACCOUNTS_SERVICE_URL}/profile/{user_id}"
+    target_url = f"{gateway_main.ACCOUNTS_SERVICE_URL}{target_path}"
     return await _proxy_request_analytics(request, target_url, headers)
 
 

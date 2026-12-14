@@ -4,18 +4,40 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import logging
 import secrets
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 import httpx
 from database import get_db
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from models import WebhookSubscription
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
+from ssrf_validator import (
+    SSRFValidationError,
+    create_ssrf_safe_async_client,
+    read_response_capped,
+    resolve_and_validate_webhook_url,
+    validate_webhook_url_static,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/messaging/webhooks", tags=["webhooks"])
+
+
+def require_user_id(x_user_id: str | None = Header(None, alias="X-User-Id")) -> str:
+    """Require an authenticated user ID from X-User-Id header."""
+    if not x_user_id or not x_user_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    return x_user_id.strip()
 
 
 # Pydantic models for request/response
@@ -24,15 +46,14 @@ class WebhookSubscriptionCreate(BaseModel):
 
     target_url: str
     events: list[str]
-    filters: dict | None = {}
+    filters: dict[str, Any] | None = Field(default_factory=dict)
     lease_expires_at: datetime | None = None
 
     @field_validator("target_url")
     @classmethod
-    def validate_https(cls, v: str) -> str:
-        """Validate that target_url uses HTTPS."""
-        if not v.startswith("https://"):
-            raise ValueError("target_url must use HTTPS protocol")
+    def validate_target_url(cls, v: str) -> str:
+        """Validate that target_url uses HTTPS on port 443 and is not a disallowed literal."""
+        validate_webhook_url_static(v)
         return v
 
     @field_validator("events")
@@ -45,20 +66,27 @@ class WebhookSubscriptionCreate(BaseModel):
 
 
 class WebhookSubscriptionResponse(BaseModel):
-    """Response model for webhook subscription."""
+    """Response model for webhook subscription (secret omitted)."""
 
     id: UUID
+    owner_id: str | None = None
     service: str
     target_url: str
-    secret: str
+    has_secret: bool = True
     events: list[str]
-    filters: dict
+    filters: dict[str, Any]
     active: str
     lease_expires_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WebhookSubscriptionCreateResponse(WebhookSubscriptionResponse):
+    """Response model returned once upon creation (includes HMAC secret)."""
+
+    secret: str
 
 
 class WebhookSubscriptionList(BaseModel):
@@ -92,26 +120,29 @@ def generate_hmac_signature(payload: bytes, secret: str) -> str:
     return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
 
 
-@router.post("/subscriptions", response_model=WebhookSubscriptionResponse, status_code=201)
+@router.post("/subscriptions", response_model=WebhookSubscriptionCreateResponse, status_code=201)
 async def create_webhook_subscription(
     subscription: WebhookSubscriptionCreate,
     request: Request,
     db: Session = Depends(get_db),
-    x_user_id: str | None = Header(None, alias="X-User-Id"),
+    user_id: str = Depends(require_user_id),
 ):
-    """
-    Create a new webhook subscription.
+    """Create a new webhook subscription owned by the authenticated user.
 
-    - **target_url**: HTTPS URL to receive webhook events
-    - **events**: List of event types to subscribe to (e.g., ["message.created", "channel.created"])
-    - **filters**: Optional filters (e.g., {"channel_ids": ["uuid"], "user_ids": ["uuid"]})
-    - **lease_expires_at**: Optional expiration time for auto-cleanup
+    The HMAC signing `secret` is returned only once in this response.
     """
-    # Generate secret for HMAC signing
+    try:
+        await resolve_and_validate_webhook_url(subscription.target_url)
+    except SSRFValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
     secret = generate_secret()
 
-    # Create webhook subscription
     webhook_sub = WebhookSubscription(
+        owner_id=user_id,
         service="messaging",
         target_url=subscription.target_url,
         secret=secret,
@@ -130,14 +161,15 @@ async def create_webhook_subscription(
 
 @router.get("/subscriptions", response_model=WebhookSubscriptionList)
 async def list_webhook_subscriptions(
-    active: str | None = None, db: Session = Depends(get_db), x_user_id: str | None = Header(None, alias="X-User-Id")
+    active: str | None = None,
+    db: Session = Depends(get_db),
+    user_id: str = Depends(require_user_id),
 ):
-    """
-    List all webhook subscriptions.
-
-    - **active**: Optional filter by active status ("true" or "false")
-    """
-    query = db.query(WebhookSubscription).filter(WebhookSubscription.service == "messaging")
+    """List webhook subscriptions owned by the authenticated user."""
+    query = db.query(WebhookSubscription).filter(
+        WebhookSubscription.service == "messaging",
+        WebhookSubscription.owner_id == user_id,
+    )
 
     if active is not None:
         query = query.filter(WebhookSubscription.active == active)
@@ -149,14 +181,18 @@ async def list_webhook_subscriptions(
 
 @router.get("/subscriptions/{subscription_id}", response_model=WebhookSubscriptionResponse)
 async def get_webhook_subscription(
-    subscription_id: UUID, db: Session = Depends(get_db), x_user_id: str | None = Header(None, alias="X-User-Id")
+    subscription_id: UUID,
+    db: Session = Depends(get_db),
+    user_id: str = Depends(require_user_id),
 ):
-    """
-    Get a specific webhook subscription by ID.
-    """
+    """Get a specific webhook subscription owned by the authenticated user."""
     subscription = (
         db.query(WebhookSubscription)
-        .filter(WebhookSubscription.id == subscription_id, WebhookSubscription.service == "messaging")
+        .filter(
+            WebhookSubscription.id == subscription_id,
+            WebhookSubscription.service == "messaging",
+            WebhookSubscription.owner_id == user_id,
+        )
         .first()
     )
 
@@ -168,14 +204,18 @@ async def get_webhook_subscription(
 
 @router.delete("/subscriptions/{subscription_id}", status_code=204)
 async def delete_webhook_subscription(
-    subscription_id: UUID, db: Session = Depends(get_db), x_user_id: str | None = Header(None, alias="X-User-Id")
+    subscription_id: UUID,
+    db: Session = Depends(get_db),
+    user_id: str = Depends(require_user_id),
 ):
-    """
-    Delete a webhook subscription.
-    """
+    """Delete a webhook subscription owned by the authenticated user."""
     subscription = (
         db.query(WebhookSubscription)
-        .filter(WebhookSubscription.id == subscription_id, WebhookSubscription.service == "messaging")
+        .filter(
+            WebhookSubscription.id == subscription_id,
+            WebhookSubscription.service == "messaging",
+            WebhookSubscription.owner_id == user_id,
+        )
         .first()
     )
 
@@ -192,25 +232,39 @@ async def delete_webhook_subscription(
 async def test_webhook_delivery(
     test_request: TestDeliveryRequest,
     db: Session = Depends(get_db),
-    x_user_id: str | None = Header(None, alias="X-User-Id"),
+    user_id: str = Depends(require_user_id),
 ):
-    """
-    Send a test webhook event to verify the subscription is working.
-
-    - **subscription_id**: ID of the webhook subscription to test
-    """
-    # Get subscription
+    """Send a test webhook event to verify the caller's subscription is working."""
     subscription = (
         db.query(WebhookSubscription)
-        .filter(WebhookSubscription.id == test_request.subscription_id, WebhookSubscription.service == "messaging")
+        .filter(
+            WebhookSubscription.id == test_request.subscription_id,
+            WebhookSubscription.service == "messaging",
+            WebhookSubscription.owner_id == user_id,
+        )
         .first()
     )
 
     if not subscription:
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
 
-    # Generate test event
     delivery_id = secrets.token_urlsafe(16)
+
+    # Re-validate target_url against SSRF / DNS rebinding right before connecting
+    try:
+        await resolve_and_validate_webhook_url(subscription.target_url)
+    except SSRFValidationError as exc:
+        logger.warning(
+            "Blocked test webhook delivery for subscription %s: %s",
+            subscription.id,
+            exc,
+        )
+        return {
+            "delivery_id": delivery_id,
+            "status": "failed",
+            "message": "Test webhook delivery failed",
+        }
+
     test_event = {
         "event_type": "test.webhook",
         "delivery_id": delivery_id,
@@ -218,18 +272,14 @@ async def test_webhook_delivery(
         "data": {"message": "This is a test webhook delivery", "subscription_id": str(subscription.id)},
     }
 
-    # Serialize payload
-    import json
-
     payload = json.dumps(test_event).encode("utf-8")
-
-    # Generate HMAC signature
     signature = generate_hmac_signature(payload, subscription.secret)
 
-    # Send HTTP POST request
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
+        async with (
+            create_ssrf_safe_async_client(timeout=10.0) as client,
+            client.stream(
+                "POST",
                 subscription.target_url,
                 content=payload,
                 headers={
@@ -240,20 +290,27 @@ async def test_webhook_delivery(
                     "X-Retry": "0",
                     "User-Agent": "SocialMessagingPlatform/1.0",
                 },
-            )
+            ) as response,
+        ):
+            await read_response_capped(response)
 
-            if response.status_code >= 200 and response.status_code < 300:
+            if 200 <= response.status_code < 300:
                 return {
                     "delivery_id": delivery_id,
                     "status": "success",
                     "message": f"Test webhook delivered successfully (HTTP {response.status_code})",
                 }
-            else:
+            if 300 <= response.status_code < 400:
                 return {
                     "delivery_id": delivery_id,
                     "status": "failed",
-                    "message": f"Test webhook delivery failed with HTTP {response.status_code}",
+                    "message": "Test webhook delivery failed: redirects are not allowed",
                 }
+            return {
+                "delivery_id": delivery_id,
+                "status": "failed",
+                "message": f"Test webhook delivery failed with HTTP {response.status_code}",
+            }
 
     except httpx.TimeoutException:
         return {
@@ -261,5 +318,14 @@ async def test_webhook_delivery(
             "status": "failed",
             "message": "Test webhook delivery timed out after 10 seconds",
         }
-    except Exception as e:
-        return {"delivery_id": delivery_id, "status": "failed", "message": f"Test webhook delivery failed: {str(e)}"}
+    except Exception as exc:
+        logger.warning(
+            "Test webhook delivery failed for subscription %s: %s",
+            subscription.id,
+            exc,
+        )
+        return {
+            "delivery_id": delivery_id,
+            "status": "failed",
+            "message": "Test webhook delivery failed",
+        }

@@ -164,7 +164,7 @@ class CalendarPlanService:
         except Exception as e:
             await db.rollback()
             logger.exception("calendar_plan_create_failed", user_id=user_id)
-            raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Internal server error: {e!s}")
 
     @staticmethod
     async def create_variant(
@@ -207,7 +207,7 @@ class CalendarPlanService:
         db.add(variant)
         await db.flush()
 
-        for meso_idx, src_meso in enumerate(source.mesocycles or []):
+        for _meso_idx, src_meso in enumerate(source.mesocycles or []):
             meso = Mesocycle(
                 name=src_meso.name,
                 order_index=src_meso.order_index,
@@ -217,7 +217,7 @@ class CalendarPlanService:
             db.add(meso)
             await db.flush()
 
-            for micro_idx, src_micro in enumerate(src_meso.microcycles or []):
+            for _micro_idx, src_micro in enumerate(src_meso.microcycles or []):
                 micro = Microcycle(
                     name=src_micro.name,
                     order_index=src_micro.order_index,
@@ -230,7 +230,7 @@ class CalendarPlanService:
                 db.add(micro)
                 await db.flush()
 
-                for w_idx, src_pw in enumerate(src_micro.plan_workouts or []):
+                for _w_idx, src_pw in enumerate(src_micro.plan_workouts or []):
                     pw = PlanWorkout(
                         day_label=src_pw.day_label,
                         order_index=src_pw.order_index,
@@ -239,7 +239,7 @@ class CalendarPlanService:
                     db.add(pw)
                     await db.flush()
 
-                    for ex_idx, src_ex in enumerate(src_pw.exercises or []):
+                    for _ex_idx, src_ex in enumerate(src_pw.exercises or []):
                         pe = PlanExercise(
                             exercise_definition_id=src_ex.exercise_definition_id,
                             exercise_name=src_ex.exercise_name,
@@ -249,7 +249,7 @@ class CalendarPlanService:
                         db.add(pe)
                         await db.flush()
 
-                        for set_idx, src_set in enumerate(src_ex.sets or []):
+                        for _set_idx, src_set in enumerate(src_ex.sets or []):
                             ps = PlanSet(
                                 order_index=src_set.order_index,
                                 intensity=src_set.intensity,
@@ -388,7 +388,7 @@ class CalendarPlanService:
             logger.exception("calendar_plan_get_failed", plan_id=plan_id, user_id=user_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to get plan: {str(e)}",
+                detail=f"Failed to get plan: {e!s}",
             )
 
     @staticmethod
@@ -458,7 +458,7 @@ class CalendarPlanService:
             logger.exception("calendar_plan_list_failed", user_id=user_id, roots_only=roots_only)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to fetch plans: {str(e)}",
+                detail=f"Failed to fetch plans: {e!s}",
             )
 
     @staticmethod
@@ -515,7 +515,7 @@ class CalendarPlanService:
             logger.exception("calendar_plan_favorites_failed", user_id=user_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to fetch favorite plans: {str(e)}",
+                detail=f"Failed to fetch favorite plans: {e!s}",
             )
 
     @staticmethod
@@ -530,7 +530,10 @@ class CalendarPlanService:
                     .selectinload(PlanWorkout.exercises)
                     .selectinload(PlanExercise.sets)
                 )
-                .where(CalendarPlan.id == plan_id)
+                .where(
+                    CalendarPlan.id == plan_id,
+                    or_(CalendarPlan.user_id == user_id, CalendarPlan.is_public.is_(True)),
+                )
             )
             result = await db.execute(stmt)
             plan = result.scalars().first()
@@ -604,7 +607,7 @@ class CalendarPlanService:
             logger.exception("calendar_plan_generate_workouts_failed", plan_id=plan_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to generate workouts: {str(e)}",
+                detail=f"Failed to generate workouts: {e!s}",
             )
 
     @staticmethod
@@ -621,9 +624,7 @@ class CalendarPlanService:
             return False
         if gt is not None and not (value is not None and value > gt):
             return False
-        if gte is not None and not (value is not None and value >= gte):
-            return False
-        return True
+        return not (gte is not None and not (value is not None and value >= gte))
 
     @staticmethod
     async def apply_mass_edit(
@@ -774,7 +775,7 @@ class CalendarPlanService:
             logger.exception("calendar_plan_mass_edit_failed", plan_id=plan_id, user_id=user_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to apply mass edit: {str(e)}",
+                detail=f"Failed to apply mass edit: {e!s}",
             )
 
     @staticmethod
@@ -839,7 +840,7 @@ class CalendarPlanService:
                                         )
                                         plan_set.effort = int(new_effort)
                                         changed = True
-                                except Exception as exc:  # noqa: BLE001
+                                except Exception as exc:
                                     logger.warning(
                                         "plan_set_recalc_failed",
                                         plan_id=plan_id,
@@ -863,12 +864,12 @@ class CalendarPlanService:
             return CalendarPlanService._get_plan_response(plan)
         except HTTPException:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             await db.rollback()
             logger.exception("calendar_plan_recalc_failed", plan_id=plan_id, user_id=user_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to recalc plan sets: {str(e)}",
+                detail=f"Failed to recalc plan sets: {e!s}",
             )
 
     @staticmethod
@@ -1012,12 +1013,13 @@ class CalendarPlanService:
                 )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to delete plan: {str(e)}",
+                detail=f"Failed to delete plan: {e!s}",
             )
 
     @staticmethod
     async def _get_exercise_details(exercise_definition_id: int) -> dict:
         import os
+
         import httpx
 
         exercises_base = (os.getenv("EXERCISES_SERVICE_URL") or "http://exercises-service:8002").rstrip("/")

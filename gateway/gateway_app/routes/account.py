@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 
 import httpx
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response, status
 
+from gateway_app import main as gateway_main  # type: ignore
 from gateway_app.config import ACCOUNTS_SERVICE_URL
+from gateway_app.security import get_authenticated_uid
 
 logger = structlog.get_logger(__name__)
 
@@ -22,11 +25,7 @@ def _mask_uid(uid: str) -> str:
 
 
 def _get_uid(request: Request) -> str:
-    user = getattr(request.state, "user", None)
-    uid = user.get("uid") if isinstance(user, dict) else None
-    if not uid:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    return str(uid)
+    return get_authenticated_uid(request)
 
 
 async def _revoke_firebase_refresh_tokens(uid: str) -> dict[str, Any]:
@@ -39,10 +38,8 @@ async def _revoke_firebase_refresh_tokens(uid: str) -> dict[str, Any]:
         gateway_main.auth.revoke_refresh_tokens(uid, app=gateway_main._FIREBASE_APP)
         return {"ok": True}
     except Exception as exc:
-        try:
+        with contextlib.suppress(Exception):
             logger.warning("purge_revoke_tokens_failed", user_id=_mask_uid(uid), error=str(exc))
-        except Exception:
-            pass
         return {"ok": False, "error": str(exc)}
 
 
@@ -66,7 +63,7 @@ async def _call_internal_purge(
     headers["X-User-Id"] = uid
 
     timeout = httpx.Timeout(connect=5.0, read=60.0, write=60.0, pool=60.0)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         try:
             resp = await client.post(url, headers=headers)
             ok = 200 <= resp.status_code < 300
@@ -147,17 +144,17 @@ async def _run_purge(uid: str, headers_base: dict[str, str]) -> dict[str, Any]:
 async def purge_account(request: Request) -> dict[str, Any]:
     uid = _get_uid(request)
 
-    try:
+    with contextlib.suppress(Exception):
         gateway_main._invalidate_profile_cache_for_user(uid)
-    except Exception:
-        pass
 
     revoke_result = await _revoke_firebase_refresh_tokens(uid)
 
     headers_base = gateway_main._forward_headers(request)
 
     try:
-        asyncio.create_task(_run_purge(uid, headers_base))
+        task = asyncio.create_task(_run_purge(uid, headers_base))
+        gateway_main._BACKGROUND_TASKS.add(task)
+        task.add_done_callback(gateway_main._BACKGROUND_TASKS.discard)
     except Exception:
         await _run_purge(uid, headers_base)
 
@@ -171,31 +168,29 @@ async def proxy_users(
     """Proxy requests to Accounts Service users endpoint."""
     if not ACCOUNTS_SERVICE_URL:
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Accounts service is not configured"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Accounts service is not configured"
         )
 
     try:
-        async with httpx.AsyncClient() as client:
-            headers = dict(request.headers)
-            headers.pop("host", None)
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            headers = gateway_main._forward_headers(request)
 
             response = await client.request(
                 method=request.method,
                 url=f"{ACCOUNTS_SERVICE_URL}/users",
                 headers=headers,
-                params=request.query_params,
+                params=gateway_main._forward_query_params(request),
             )
 
             return Response(
                 content=response.content,
                 status_code=response.status_code,
-                headers=dict(response.headers)
+                headers=dict(response.headers),
+                media_type=response.headers.get("content-type"),
             )
 
     except httpx.RequestError as e:
         logger.error(f"Error proxying to accounts service: {e}")
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Accounts service is temporarily unavailable"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Accounts service is temporarily unavailable"
         )

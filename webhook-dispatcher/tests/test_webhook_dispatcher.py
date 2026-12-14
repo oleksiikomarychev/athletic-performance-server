@@ -1,22 +1,26 @@
-"""Unit tests for Webhook Dispatcher service."""
+"""Unit and security tests for Webhook Dispatcher service."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from unittest.mock import MagicMock, patch
+from uuid import NAMESPACE_DNS, uuid4, uuid5
 
+import delivery as delivery_module
 import httpx
 import pytest
+import ssrf_validator
 from config import Settings
 from database import normalize_sync_database_url
-from delivery import DeliveryResult, WebhookDelivery
+from delivery import BLOCKED_TARGET_ERROR, DeliveryResult, WebhookDelivery
 from event_processor import EventProcessor
 from models import WebhookSubscription
 from redis_client import RedisStreamClient
+from ssrf_validator import SSRFValidationError, is_global_ip, read_response_capped
 from stream_consumer import StreamConsumer
 from webhook_manager import WebhookManager
 
@@ -69,23 +73,26 @@ def test_retry_delay_calculation() -> None:
     assert delivery.get_retry_delay(2) == 900
     assert delivery.get_retry_delay(3) == 3600
     assert delivery.get_retry_delay(4) == 10800
-    # Greater than max index uses last delay
     assert delivery.get_retry_delay(10) == 10800
-    # Negative index handled gracefully
     assert delivery.get_retry_delay(-1) == 60
 
 
 def test_should_retry_rules() -> None:
-    """Test HTTP status code and network error retry classification."""
+    """Test HTTP status code, redirect, SSRF-block, and network error retry classification."""
     delivery = WebhookDelivery()
     # Network / timeout errors
     assert delivery.should_retry(None, "Timeout") is True
+    # SSRF-blocked target must NOT retry
+    assert delivery.should_retry(None, BLOCKED_TARGET_ERROR) is False
     # Server errors (5xx)
     assert delivery.should_retry(500, "Internal Server Error") is True
     assert delivery.should_retry(502, "Bad Gateway") is True
     assert delivery.should_retry(503, "Service Unavailable") is True
     # Rate limiting (429)
     assert delivery.should_retry(429, "Too Many Requests") is True
+    # Redirects (3xx) should NOT retry
+    assert delivery.should_retry(301, "Redirect not allowed: 301") is False
+    assert delivery.should_retry(302, "Redirect not allowed: 302") is False
     # Client errors (4xx except 429) should NOT retry
     assert delivery.should_retry(400, "Bad Request") is False
     assert delivery.should_retry(401, "Unauthorized") is False
@@ -94,52 +101,202 @@ def test_should_retry_rules() -> None:
 
 
 @pytest.mark.asyncio
-async def test_webhook_delivery_success() -> None:
+async def test_webhook_delivery_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test successful webhook delivery returns tuple-compatible DeliveryResult."""
     delivery = WebhookDelivery()
     sub = WebhookSubscription(
         id=uuid4(),
+        owner_id="user-1",
         service="social",
         target_url="https://example.com/webhook",
         secret="test-secret",
         events=["post.created"],
     )
 
-    mock_response = MagicMock(status_code=200)
-    with patch.object(delivery.http_client, "post", new_callable=AsyncMock) as mock_post:
-        mock_post.return_value = mock_response
-        result = await delivery.deliver(sub, {"event_type": "post.created", "post_id": "123"})
+    async def _fake_resolve(url: str) -> list[str]:
+        return ["93.184.216.34"]
 
-        assert result.success is True
-        assert result.status_code == 200
-        assert result.error_message is None
-        # Verify tuple unpacking compatibility
-        success, code, err, del_id = result
-        assert success is True
-        assert code == 200
-        assert err is None
-        assert del_id == result.delivery_id
+    @asynccontextmanager
+    async def _fake_stream(method: str, url: str, **kwargs):
+        yield httpx.Response(200, content=b"ok")
+
+    monkeypatch.setattr(delivery_module, "resolve_and_validate_webhook_url", _fake_resolve)
+    monkeypatch.setattr(delivery.http_client, "stream", _fake_stream)
+
+    result = await delivery.deliver(sub, {"event_type": "post.created", "post_id": "123"})
+
+    assert result.success is True
+    assert result.status_code == 200
+    assert result.error_message is None
+    success, code, err, del_id = result
+    assert success is True
+    assert code == 200
+    assert err is None
+    assert del_id == result.delivery_id
 
 
 @pytest.mark.asyncio
-async def test_webhook_delivery_timeout() -> None:
+async def test_webhook_delivery_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test webhook delivery timeout handling."""
     delivery = WebhookDelivery()
     sub = WebhookSubscription(
         id=uuid4(),
+        owner_id="user-1",
         service="social",
         target_url="https://example.com/webhook",
         secret="test-secret",
         events=["post.created"],
     )
 
-    with patch.object(delivery.http_client, "post", new_callable=AsyncMock) as mock_post:
-        mock_post.side_effect = httpx.TimeoutException("Read timeout")
-        result = await delivery.deliver(sub, {"event_type": "post.created"})
+    async def _fake_resolve(url: str) -> list[str]:
+        return ["93.184.216.34"]
 
-        assert result.success is False
-        assert result.status_code is None
-        assert result.error_message == "Timeout"
+    @asynccontextmanager
+    async def _timeout_stream(method: str, url: str, **kwargs):
+        raise httpx.TimeoutException("Read timeout")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(delivery_module, "resolve_and_validate_webhook_url", _fake_resolve)
+    monkeypatch.setattr(delivery.http_client, "stream", _timeout_stream)
+
+    result = await delivery.deliver(sub, {"event_type": "post.created"})
+
+    assert result.success is False
+    assert result.status_code is None
+    assert result.error_message == "Timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://127.0.0.1/hook",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/internal",
+        "https://192.168.1.5/internal",
+        "https://[::ffff:127.0.0.1]/hook",
+        "http://example.com/hook",
+        "https://example.com:8443/hook",
+        "https://user:pass@example.com/hook",
+    ],
+)
+async def test_webhook_delivery_blocks_ssrf_urls_without_http_call(
+    bad_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSRF target URLs must be rejected before any HTTP call is attempted."""
+    delivery = WebhookDelivery()
+    sub = WebhookSubscription(
+        id=uuid4(),
+        owner_id="user-1",
+        service="social",
+        target_url=bad_url,
+        secret="test-secret",
+        events=["post.created"],
+    )
+
+    stream_called = False
+
+    @asynccontextmanager
+    async def _fail_stream(*args, **kwargs):
+        nonlocal stream_called
+        stream_called = True
+        yield httpx.Response(200)
+
+    monkeypatch.setattr(delivery.http_client, "stream", _fail_stream)
+
+    result = await delivery.deliver(sub, {"event_type": "post.created"})
+
+    assert result.success is False
+    assert result.status_code is None
+    assert result.error_message == BLOCKED_TARGET_ERROR
+    assert delivery.should_retry(result.status_code, result.error_message) is False
+    assert stream_called is False
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_blocks_dns_rebinding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When DNS resolves to loopback/private IP at delivery time, delivery is aborted."""
+    delivery = WebhookDelivery()
+    sub = WebhookSubscription(
+        id=uuid4(),
+        owner_id="user-1",
+        service="social",
+        target_url="https://rebind.example.com/hook",
+        secret="test-secret",
+        events=["post.created"],
+    )
+
+    async def _rebind_dns(url: str) -> list[str]:
+        raise SSRFValidationError("Target URL resolves to a disallowed IP address")
+
+    stream_called = False
+
+    @asynccontextmanager
+    async def _fail_stream(*args, **kwargs):
+        nonlocal stream_called
+        stream_called = True
+        yield httpx.Response(200)
+
+    monkeypatch.setattr(delivery_module, "resolve_and_validate_webhook_url", _rebind_dns)
+    monkeypatch.setattr(delivery.http_client, "stream", _fail_stream)
+
+    result = await delivery.deliver(sub, {"event_type": "post.created"})
+
+    assert result.success is False
+    assert result.error_message == BLOCKED_TARGET_ERROR
+    assert stream_called is False
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_rejects_3xx_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """3xx redirects must not be followed and must fail without retrying."""
+    delivery = WebhookDelivery()
+    assert delivery.http_client.follow_redirects is False
+
+    sub = WebhookSubscription(
+        id=uuid4(),
+        owner_id="user-1",
+        service="social",
+        target_url="https://example.com/hook",
+        secret="test-secret",
+        events=["post.created"],
+    )
+
+    async def _fake_resolve(url: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    @asynccontextmanager
+    async def _redirect_stream(method: str, url: str, **kwargs):
+        yield httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    monkeypatch.setattr(delivery_module, "resolve_and_validate_webhook_url", _fake_resolve)
+    monkeypatch.setattr(delivery.http_client, "stream", _redirect_stream)
+
+    result = await delivery.deliver(sub, {"event_type": "post.created"})
+
+    assert result.success is False
+    assert result.status_code == 302
+    assert "Redirect not allowed" in (result.error_message or "")
+    assert delivery.should_retry(result.status_code, result.error_message) is False
+
+
+@pytest.mark.asyncio
+async def test_ssrf_ip_classification_and_response_cap() -> None:
+    """Verify IPv4/IPv6/IPv4-mapped SSRF checks and 64KB response body cap."""
+    assert is_global_ip("93.184.216.34") is True
+    assert is_global_ip("127.0.0.1") is False
+    assert is_global_ip("169.254.169.254") is False
+    assert is_global_ip("10.0.0.1") is False
+    assert is_global_ip("192.168.1.1") is False
+    assert is_global_ip("::1") is False
+    assert is_global_ip("::ffff:127.0.0.1") is False
+    assert is_global_ip("::ffff:169.254.169.254") is False
+
+    oversized = b"x" * (ssrf_validator.MAX_WEBHOOK_RESPONSE_BYTES + 10000)
+    resp = httpx.Response(200, content=oversized)
+    capped = await read_response_capped(resp)
+    assert len(capped) == ssrf_validator.MAX_WEBHOOK_RESPONSE_BYTES
 
 
 def test_redis_client_unconnected_guard() -> None:
@@ -155,7 +312,6 @@ def test_redis_client_unconnected_guard() -> None:
 def test_stream_consumer_parses_unpacked_event_payload() -> None:
     """Test that stream consumer correctly reconstructs payload unpacked by redis_publisher."""
     consumer = StreamConsumer()
-    # Format produced by social-service and messaging-service redis_publisher
     raw_message = {
         "event_id": str(uuid4()),
         "event_type": "post.created",
@@ -225,43 +381,118 @@ def test_stream_consumer_move_to_dlq() -> None:
         )
 
 
-def test_webhook_manager_subscription_filtering() -> None:
-    """Test webhook subscription filtering by event type, scope, author, and channel."""
+def test_webhook_manager_subscription_filtering_and_privacy() -> None:
+    """Test webhook subscription filtering, owner_id requirement, private posts, and channel access."""
     wm = WebhookManager()
 
-    sub_scope = WebhookSubscription(
+    # 1. Ownerless subscription (owner_id=None) must NEVER match
+    sub_ownerless = WebhookSubscription(
         id=uuid4(),
+        owner_id=None,
         service="social",
-        target_url="https://example.com/1",
-        secret="s1",
+        target_url="https://example.com/ownerless",
+        secret="s0",
         events=["post.created"],
-        filters={"scope": ["public"]},
+        filters={},
     )
-    assert wm._matches_subscription(sub_scope, "post.created", {"scope": "public"}) is True
-    assert wm._matches_subscription(sub_scope, "post.created", {"scope": "private"}) is False
-    assert wm._matches_subscription(sub_scope, "comment.created", {"scope": "public"}) is False
+    assert wm._matches_subscription(sub_ownerless, "post.created", {"scope": "public", "author_id": "a1"}) is False
 
+    # 2. Private & followers posts must NOT leak to another user's subscription even with filters={}
+    sub_user_b = WebhookSubscription(
+        id=uuid4(),
+        owner_id="user-b",
+        service="social",
+        target_url="https://example.com/b",
+        secret="sb",
+        events=["post.created"],
+        filters={},
+    )
+    assert wm._matches_subscription(sub_user_b, "post.created", {"scope": "public", "author_id": "user-a"}) is True
+    assert wm._matches_subscription(sub_user_b, "post.created", {"scope": "private", "author_id": "user-a"}) is False
+    assert wm._matches_subscription(sub_user_b, "post.created", {"scope": "followers", "author_id": "user-a"}) is False
+
+    # 3. Author's own subscription receives their own private post (both raw UID and normalized UUID5)
+    author_uuid = str(uuid5(NAMESPACE_DNS, "firebase:user-a"))
+    sub_user_a = WebhookSubscription(
+        id=uuid4(),
+        owner_id="user-a",
+        service="social",
+        target_url="https://example.com/a",
+        secret="sa",
+        events=["post.created"],
+        filters={},
+    )
+    assert wm._matches_subscription(sub_user_a, "post.created", {"scope": "private", "author_id": "user-a"}) is True
+    assert wm._matches_subscription(sub_user_a, "post.created", {"scope": "private", "author_id": author_uuid}) is True
+
+    # 4. Author filter on public posts
     sub_author = WebhookSubscription(
         id=uuid4(),
+        owner_id="user-b",
         service="social",
         target_url="https://example.com/2",
         secret="s2",
         events=["post.created"],
         filters={"authors": ["author-123", "author-456"]},
     )
-    assert wm._matches_subscription(sub_author, "post.created", {"author_id": "author-123"}) is True
-    assert wm._matches_subscription(sub_author, "post.created", {"author_id": "unknown"}) is False
+    assert wm._matches_subscription(sub_author, "post.created", {"scope": "public", "author_id": "author-123"}) is True
+    assert wm._matches_subscription(sub_author, "post.created", {"scope": "public", "author_id": "unknown"}) is False
 
-    sub_channel = WebhookSubscription(
+    # 5. Messaging events: foreign channel blocked; member / sender allowed
+    chan_id = str(uuid4())
+    sub_msg_outsider = WebhookSubscription(
         id=uuid4(),
+        owner_id="outsider-user",
         service="messaging",
         target_url="https://example.com/3",
         secret="s3",
-        events=["message.created"],
-        filters={"channels": ["chan-1"]},
+        events=["message.created", "channel.created"],
+        filters={"channels": [chan_id]},
     )
-    assert wm._matches_subscription(sub_channel, "message.created", {"channel_id": "chan-1"}) is True
-    assert wm._matches_subscription(sub_channel, "message.created", {"channel_id": "chan-2"}) is False
+    with patch.object(wm, "_is_channel_member", return_value=False):
+        assert (
+            wm._matches_subscription(
+                sub_msg_outsider,
+                "message.created",
+                {"channel_id": chan_id, "sender_id": "alice"},
+            )
+            is False
+        )
+        assert (
+            wm._matches_subscription(
+                sub_msg_outsider,
+                "channel.created",
+                {"channel_id": chan_id, "members": ["alice", "bob"]},
+            )
+            is False
+        )
+
+    sub_msg_member = WebhookSubscription(
+        id=uuid4(),
+        owner_id="bob",
+        service="messaging",
+        target_url="https://example.com/bob",
+        secret="sbob",
+        events=["message.created", "channel.created"],
+        filters={"channels": [chan_id]},
+    )
+    assert (
+        wm._matches_subscription(
+            sub_msg_member,
+            "channel.created",
+            {"channel_id": chan_id, "members": ["alice", "bob"]},
+        )
+        is True
+    )
+    with patch.object(wm, "_is_channel_member", return_value=True):
+        assert (
+            wm._matches_subscription(
+                sub_msg_member,
+                "message.created",
+                {"channel_id": chan_id, "sender_id": "alice"},
+            )
+            is True
+        )
 
 
 def test_webhook_manager_cache_invalidation() -> None:
@@ -283,6 +514,7 @@ async def test_event_processor_multi_subscription_tracking() -> None:
 
     sub1 = WebhookSubscription(
         id=uuid4(),
+        owner_id="user-1",
         service="social",
         target_url="https://example.com/sub1",
         secret="sec1",
@@ -291,6 +523,7 @@ async def test_event_processor_multi_subscription_tracking() -> None:
     )
     sub2 = WebhookSubscription(
         id=uuid4(),
+        owner_id="user-2",
         service="social",
         target_url="https://example.com/sub2",
         secret="sec2",
@@ -303,11 +536,10 @@ async def test_event_processor_multi_subscription_tracking() -> None:
         "message_id": "msg-test-1",
         "service": "social",
         "event_type": "post.created",
-        "payload": {"post_id": "p-1"},
+        "payload": {"post_id": "p-1", "scope": "public"},
         "retry_count": 0,
     }
 
-    # Mock webhook_manager to return both subscriptions
     with (
         patch("event_processor.webhook_manager.find_matching_webhooks") as mock_find,
         patch("event_processor.webhook_delivery.deliver") as mock_deliver,
@@ -315,7 +547,6 @@ async def test_event_processor_multi_subscription_tracking() -> None:
     ):
         mock_find.return_value = [(sub1, {"data": 1}), (sub2, {"data": 2})]
 
-        # sub1 succeeds, sub2 fails with 500 (retryable)
         mock_deliver.side_effect = [
             DeliveryResult(True, 200, None, "del-1"),
             DeliveryResult(False, 500, "Server Error", "del-2"),
@@ -323,12 +554,10 @@ async def test_event_processor_multi_subscription_tracking() -> None:
 
         await processor._process_event(event)
 
-        # Event should NOT be acknowledged yet because sub2 is pending retry!
         mock_ack.assert_not_called()
         assert "msg-test-1" in processor.active_event_deliveries
         assert str(sub2.id) in processor.active_event_deliveries["msg-test-1"]["pending_sub_ids"]
 
-        # Now execute the pending retry for sub2 with success
         retry_key = f"msg-test-1_{sub2.id}"
         assert retry_key in processor.pending_retries
         retry_info = processor.pending_retries[retry_key]
@@ -336,6 +565,5 @@ async def test_event_processor_multi_subscription_tracking() -> None:
         mock_deliver.side_effect = [DeliveryResult(True, 200, None, "del-2")]
         await processor._execute_retry(retry_key, retry_info)
 
-        # Now all subscriptions completed; event should be acknowledged!
         mock_ack.assert_called_once_with(event)
         assert "msg-test-1" not in processor.active_event_deliveries

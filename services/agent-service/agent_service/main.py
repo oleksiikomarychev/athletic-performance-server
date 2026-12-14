@@ -47,12 +47,31 @@ _firebase_request = requests.Request()
 def _verify_firebase_token_sync(token: str) -> str | None:
     if not token:
         return None
-    firebase_project_id = settings.FIREBASE_PROJECT_ID or os.getenv("FIREBASE_PROJECT_ID")
+    firebase_project_id = (settings.FIREBASE_PROJECT_ID or os.getenv("FIREBASE_PROJECT_ID") or "").strip()
+    if not firebase_project_id:
+        logger.error("firebase_project_id_not_configured")
+        return None
     try:
-        claims = id_token.verify_firebase_token(token, _firebase_request)
+        claims = id_token.verify_firebase_token(
+            token,
+            _firebase_request,
+            audience=firebase_project_id,
+        )
+        expected_issuer = f"https://securetoken.google.com/{firebase_project_id}"
+        aud = claims.get("aud")
+        iss = claims.get("iss")
+        if aud != firebase_project_id or iss != expected_issuer:
+            logger.warning(
+                "firebase_token_claims_mismatch",
+                got_aud=aud,
+                expected_aud=firebase_project_id,
+                got_iss=iss,
+                expected_iss=expected_issuer,
+            )
+            return None
         firebase_info = claims.get("firebase") or {}
         project_id = firebase_info.get("project_id")
-        if firebase_project_id and project_id and project_id != firebase_project_id:
+        if project_id and project_id != firebase_project_id:
             logger.warning(
                 "firebase_token_project_id_mismatch",
                 got=project_id,
@@ -158,28 +177,30 @@ async def simple_chat_ws(websocket: WebSocket):
             msg_type = data.get("type")
             if msg_type == "message":
                 content = str(data.get("content", ""))
-                with observe_span(
-                    "ws-simple-chat-turn",
-                    as_type="span",
-                    input={"message": content},
-                    metadata={"has_system_prompt": bool(system_prompt)},
-                ) as root_obs:
-                    with propagate_trace_attributes(
+                with (
+                    observe_span(
+                        "ws-simple-chat-turn",
+                        as_type="span",
+                        input={"message": content},
+                        metadata={"has_system_prompt": bool(system_prompt)},
+                    ) as root_obs,
+                    propagate_trace_attributes(
                         user_id=user_id,
                         session_id=session_id,
                         tags=["feature:simple_chat", f"env:{settings.APP_ENV}"],
                         metadata={"transport": "ws_simple"},
                         trace_name="ws-simple-chat-turn",
-                    ):
-                        result = await simple_chat_generator(
-                            content,
-                            state=chat_state,
-                            user_id=user_id,
-                            system_prompt=system_prompt,
-                        )
-                        chat_state = result.get("state") if isinstance(result.get("state"), dict) else chat_state
-                        reply = result.get("reply")
-                        root_obs.update(output={"reply": reply})
+                    ),
+                ):
+                    result = await simple_chat_generator(
+                        content,
+                        state=chat_state,
+                        user_id=user_id,
+                        system_prompt=system_prompt,
+                    )
+                    chat_state = result.get("state") if isinstance(result.get("state"), dict) else chat_state
+                    reply = result.get("reply")
+                    root_obs.update(output={"reply": reply})
                 if reply:
                     await websocket.send_json(
                         {

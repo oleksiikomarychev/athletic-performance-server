@@ -75,7 +75,7 @@ class ScreenToolsBuilder:
         elif screen == "coach_athlete_plan":
             tools = [
                 create_applied_plan_mass_edit_tool(user_id),
-                create_plan_analysis_tool(user_id),
+                create_plan_analysis_tool(user_id, allow_athlete_override=True),
                 analyze_athlete_history_tool(user_id),
             ]
 
@@ -140,9 +140,7 @@ class ScreenToolsBuilder:
             tools = [
                 analyze_user_max_tool(user_id),
             ]
-            arguments_prompt = (
-                f"Screen: {screen}. The user is viewing strength/analytics data. " f"User message: {content}"
-            )
+            arguments_prompt = f"Screen: {screen}. The user is viewing strength/analytics data. User message: {content}"
         elif screen == "plan_details":
             c_plan_id = session_context.get("calendar_plan_id")
             a_plan_id = session_context.get("applied_plan_id")

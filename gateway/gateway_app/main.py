@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import time
@@ -9,20 +10,21 @@ from typing import Any
 
 import httpx
 import structlog
-from backend_common.fastapi_app import (
-    add_correlation_id_middleware,
-    configure_cors_from_env,
-    instrument_with_metrics,
-)
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from redis.asyncio import Redis
 from sentry_sdk import set_tag, set_user
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from backend_common.fastapi_app import (
+    add_correlation_id_middleware,
+    configure_cors_from_env,
+    instrument_with_metrics,
+)
 from gateway_app.config import (
     ACCOUNTS_SERVICE_URL,
     AGENT_SERVICE_URL,
+    CRM_SERVICE_URL,  # noqa: F401
     EXERCISES_SERVICE_URL,
     MESSENGER_APP_ID,
     PLANS_SERVICE_URL,
@@ -54,6 +56,12 @@ from gateway_app.routes.sessions import sessions_router
 from gateway_app.routes.social import social_router
 from gateway_app.routes.user_max import user_max_router
 from gateway_app.routes.workouts import workout_metrics_router, workouts_router
+from gateway_app.security import (
+    forward_headers,
+    get_authenticated_uid,
+    validate_path_segment,
+    validate_proxy_path,
+)
 
 configure_logging()
 logger = structlog.get_logger(__name__)
@@ -145,16 +153,7 @@ def _bind_sentry_user(uid: str | None) -> None:
 
 
 def _forward_headers(request: Request) -> dict[str, str]:
-    allowed_header_names = {"traceparent", "x-request-id", "content-type", "accept"}
-    forwarded: dict[str, str] = {k: v for k, v in request.headers.items() if k.lower() in allowed_header_names}
-
-    user = getattr(request.state, "user", None)
-    if user:
-        uid = user.get("uid")
-        if uid:
-            forwarded["X-User-Id"] = str(uid)
-
-    return forwarded
+    return forward_headers(request)
 
 
 def _forward_query_params(request: Request) -> list[tuple[str, str]]:
@@ -170,7 +169,7 @@ async def _proxy_request(request: Request, target_url: str, headers: dict[str, s
         write=_DEFAULT_PROXY_TIMEOUT,
         pool=_DEFAULT_PROXY_TIMEOUT,
     )
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         body = await request.body()
         response = await client.request(
             method=request.method,
@@ -189,9 +188,6 @@ async def _proxy_request(request: Request, target_url: str, headers: dict[str, s
 
 def _forward_messenger_headers(request: Request) -> dict[str, str]:
     headers = _forward_headers(request)
-    authorization = request.headers.get("authorization")
-    if authorization:
-        headers["Authorization"] = authorization
     if MESSENGER_APP_ID:
         headers["X-App-Id"] = MESSENGER_APP_ID
     return headers
@@ -204,7 +200,8 @@ def _build_messenger_target(base_url: str, path: str) -> str:
     return f"{base_url.rstrip('/')}/{suffix.lstrip('/')}"
 
 
-_FIREBASE_APP: firebase_admin.App | None = None if firebase_admin else None  # type: ignore
+_FIREBASE_APP: firebase_admin.App | None = None  # type: ignore
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
 _FIREBASE_CHECK_REVOKED = True
 _FIREBASE_AUDIENCE: str | None = os.getenv("FIREBASE_PROJECT_ID")
 _FIREBASE_ISSUER: str | None = None
@@ -261,22 +258,18 @@ async def _get_rate_limit_redis() -> Redis | None:
         )
         await client.ping()
         _rate_limit_redis = client
-        try:
+        with contextlib.suppress(Exception):
             logger.info(
                 "gateway_rate_limit_redis_connected",
                 host=_GATEWAY_REDIS_HOST,
                 port=_GATEWAY_REDIS_PORT,
                 db=_GATEWAY_REDIS_DB,
             )
-        except Exception:
-            pass
         return _rate_limit_redis
     except Exception as exc:
         if not _rate_limit_redis_error_logged:
-            try:
+            with contextlib.suppress(Exception):
                 logger.error("gateway_rate_limit_redis_connection_failed", error=str(exc))
-            except Exception:
-                pass
             _rate_limit_redis_error_logged = True
         return None
 
@@ -320,9 +313,7 @@ def _is_public_route(method: str, path: str) -> bool:
         if path.startswith("/api/v1/avatars/") and path.endswith(".png"):
             return True
 
-        if path.startswith("/api/v1/exercises/definitions/") and (
-            path.endswith("/media/image") or path.endswith("/media/gif")
-        ):
+        if path.startswith("/api/v1/exercises/definitions/") and (path.endswith(("/media/image", "/media/gif"))):
             return True
     return False
 
@@ -367,10 +358,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             if count == 1:
                 await redis.expire(key, ttl)
         except Exception as exc:
-            try:
+            with contextlib.suppress(Exception):
                 logger.warning("gateway_rate_limit_redis_operation_failed", error=str(exc))
-            except Exception:
-                pass
             return await call_next(request)
 
         if count > _RATE_LIMIT_REQUESTS:
@@ -518,10 +507,10 @@ async def workouts_health(request: Request) -> dict:
         return {"status": "ok", "workouts_service": {"ok": False, "error": "not_configured"}}
     headers = _forward_headers(request)
     timeout = httpx.Timeout(connect=3.0, read=3.0, write=3.0, pool=3.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         try:
             url = f"{WORKOUTS_SERVICE_URL}/health"
-            r = await client.get(url, headers=headers, follow_redirects=True)
+            r = await client.get(url, headers=headers)
             ok = 200 <= r.status_code < 300
             return {"status": "ok", "workouts_service": {"ok": ok, "status": r.status_code}}
         except Exception as exc:
@@ -542,14 +531,14 @@ async def upstreams_health(request: Request) -> dict:
     }
     timeout = httpx.Timeout(connect=5.0, read=5.0, write=5.0, pool=5.0)
     results: dict[str, dict] = {}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for name, base in services.items():
             if not base:
                 results[name] = {"ok": False, "error": "not_configured"}
                 continue
             url = f"{base}/health"
             try:
-                r = await client.get(url, headers=headers, follow_redirects=True)
+                r = await client.get(url, headers=headers)
                 ok = 200 <= r.status_code < 300
                 results[name] = {
                     "ok": ok,
@@ -686,7 +675,7 @@ async def stripe_connect_refresh_page() -> HTMLResponse:
 
 async def fetch_service_spec(url: str) -> dict:
     timeout = httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for attempt in range(10):
             try:
                 r = await client.get(f"{url}/openapi.json", headers={"Accept": "application/json"})
@@ -733,7 +722,7 @@ def merge_openapi_schemas(specs: list[dict], services: dict) -> dict:
         "plans": "/api/v1",
     }
 
-    for service_name, spec in zip(services.keys(), specs):
+    for service_name, spec in zip(services.keys(), specs, strict=False):
         if not spec or "paths" not in spec:
             continue
         prefix = service_prefixes.get(service_name, "")
@@ -761,10 +750,8 @@ async def aggregate_openapi():
         "yes",
     }
     if not fetch_on_start:
-        try:
+        with contextlib.suppress(Exception):
             logger.info("Skipping OpenAPI aggregation on startup (FETCH_OPENAPI_ON_STARTUP=false)")
-        except Exception:
-            pass
         return
     services = {
         "rpe": RPE_SERVICE_URL,
@@ -773,7 +760,7 @@ async def aggregate_openapi():
         "workouts": WORKOUTS_SERVICE_URL,
         "plans": PLANS_SERVICE_URL,
     }
-    try:
+    with contextlib.suppress(Exception):
         logger.info(
             "upstream_urls",
             rpe=RPE_SERVICE_URL,
@@ -783,13 +770,11 @@ async def aggregate_openapi():
             plans=PLANS_SERVICE_URL,
             agent=AGENT_SERVICE_URL,
         )
-    except Exception:
-        pass
 
     specs = await asyncio.gather(*[fetch_service_spec(url) for url in services.values() if url])
 
     merged_spec = merge_openapi_schemas(specs, services)
-    for service_name, spec in zip(services.keys(), specs):
+    for service_name, spec in zip(services.keys(), specs, strict=False):
         if spec:
             logger.info("openapi_spec_fetch_success", service=service_name)
         else:
@@ -802,7 +787,9 @@ async def refresh_openapi(request: Request) -> JSONResponse:
     bg = str(request.query_params.get("background", "true")).strip().lower() in {"1", "true", "yes"}
     if bg:
         try:
-            asyncio.create_task(aggregate_openapi())
+            task = asyncio.create_task(aggregate_openapi())
+            _BACKGROUND_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_TASKS.discard)
         except Exception:
             await aggregate_openapi()
         return JSONResponse({"status": "scheduled"})
@@ -813,11 +800,7 @@ async def refresh_openapi(request: Request) -> JSONResponse:
 
 @app.post("/api/v1/profile/photo/apply")
 async def apply_profile_photo(request: Request) -> JSONResponse:
-    user = getattr(request.state, "user", None)
-    uid = user.get("uid") if user else None
-    if not uid:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    uid = str(uid)
+    uid = get_authenticated_uid(request)
 
     data = await request.body()
     if not data:
@@ -835,8 +818,8 @@ async def apply_profile_photo(request: Request) -> JSONResponse:
             write=_DEFAULT_PROXY_TIMEOUT,
             pool=_DEFAULT_PROXY_TIMEOUT,
         )
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            r = await client.post(target_url, headers=headers, content=data, follow_redirects=True)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            r = await client.post(target_url, headers=headers, content=data)
     except httpx.RequestError:
         raise HTTPException(status_code=502, detail="Failed to store avatar")
     if r.status_code >= 400:
@@ -860,8 +843,8 @@ async def apply_profile_photo(request: Request) -> JSONResponse:
             profile_headers = dict(headers)
             profile_headers["Content-Type"] = "application/json"
             payload = json.dumps({"photo_url": photo_url})
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                await client.patch(profile_url, headers=profile_headers, content=payload, follow_redirects=True)
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                await client.patch(profile_url, headers=profile_headers, content=payload)
     except Exception as e:
         logger.warning("avatar_update_profile_patch_failed", error=str(e))
 
@@ -886,8 +869,10 @@ async def proxy_generate_avatar(request: Request) -> Response:
 
 @app.get("/api/v1/avatars/{uid}.png")
 async def proxy_avatar(uid: str, request: Request) -> Response:
+    safe_uid = validate_path_segment(uid)
+    target_path = validate_proxy_path(f"{safe_uid}.png", "/avatars")
     headers = _forward_headers(request)
-    target_url = f"{ACCOUNTS_SERVICE_URL}/avatars/{uid}.png"
+    target_url = f"{ACCOUNTS_SERVICE_URL}{target_path}"
     return await _proxy_request(request, target_url, headers)
 
 
@@ -902,9 +887,11 @@ def _date_key_from_iso(iso_str: str) -> str:
 async def _fetch_target_profile(user_id: str) -> dict:
     if not ACCOUNTS_SERVICE_URL:
         raise HTTPException(status_code=503, detail="Accounts service unavailable")
-    target_url = f"{ACCOUNTS_SERVICE_URL}/profile/{user_id}"
+    safe_user_id = validate_path_segment(user_id)
+    target_path = validate_proxy_path(safe_user_id, "/profile")
+    target_url = f"{ACCOUNTS_SERVICE_URL}{target_path}"
     try:
-        async with httpx.AsyncClient(timeout=_DEFAULT_PROXY_TIMEOUT, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=_DEFAULT_PROXY_TIMEOUT, follow_redirects=False) as client:
             resp = await client.get(target_url)
     except httpx.RequestError as exc:
         raise HTTPException(status_code=502, detail="Accounts service unavailable") from exc
@@ -924,8 +911,9 @@ async def _fetch_target_profile(user_id: str) -> dict:
 
 
 async def purge_service(service: str, user_id: str):
-    service_url = f"http://{service}-service/internal/users/{user_id}/purge"
-    async with httpx.AsyncClient() as client:
+    safe_user_id = validate_path_segment(user_id)
+    service_url = f"http://{service}-service/internal/users/{safe_user_id}/purge"
+    async with httpx.AsyncClient(follow_redirects=False) as client:
         response = await client.post(service_url, headers={"X-Internal-Secret": os.getenv("INTERNAL_GATEWAY_SECRET")})
     response.raise_for_status()
     return response.json

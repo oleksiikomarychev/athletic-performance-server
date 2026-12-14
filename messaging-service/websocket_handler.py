@@ -35,12 +35,28 @@ def _verify_firebase_token_sync(token: str) -> str | None:
     """Synchronously verify a Firebase ID token and extract its user ID."""
     if not token or google_id_token is None or _firebase_request is None:
         return None
-    firebase_project_id = settings.firebase_project_id or os.getenv("FIREBASE_PROJECT_ID")
+    firebase_project_id = (settings.firebase_project_id or os.getenv("FIREBASE_PROJECT_ID") or "").strip()
+    if not firebase_project_id:
+        logger.error("FIREBASE_PROJECT_ID is not configured; refusing Firebase token authentication (fail-closed)")
+        return None
     try:
-        claims = google_id_token.verify_firebase_token(token, _firebase_request)
+        claims = google_id_token.verify_firebase_token(
+            token,
+            _firebase_request,
+            audience=firebase_project_id,
+        )
+        expected_iss = f"https://securetoken.google.com/{firebase_project_id}"
+        if claims.get("aud") != firebase_project_id or claims.get("iss") != expected_iss:
+            logger.warning(
+                "Firebase token aud/iss mismatch: aud=%s iss=%s expected_project=%s",
+                claims.get("aud"),
+                claims.get("iss"),
+                firebase_project_id,
+            )
+            return None
         firebase_info = claims.get("firebase") or {}
         project_id = firebase_info.get("project_id")
-        if firebase_project_id and project_id and project_id != firebase_project_id:
+        if project_id and project_id != firebase_project_id:
             logger.warning(
                 "Firebase token project_id mismatch: got=%s expected=%s",
                 project_id,
@@ -76,6 +92,7 @@ class ConnectionManager:
 
         # Map of WebSocket -> last heartbeat timestamp
         self.connection_heartbeats: dict[WebSocket, datetime] = {}
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def connect(self, websocket: WebSocket, user_id: str):
         """Accept and register a new WebSocket connection."""
@@ -100,7 +117,9 @@ class ConnectionManager:
 
         # Notify presence change if this is the first connection
         if is_first_connection:
-            asyncio.create_task(notify_presence_change(user_id, "online"))
+            task = asyncio.create_task(notify_presence_change(user_id, "online"))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
         logger.info(f"WebSocket connected: user_id={user_id}, total_connections={len(self.user_connections[user_id])}")
 
@@ -146,7 +165,9 @@ class ConnectionManager:
 
         # Notify presence change if this was the last connection
         if is_last_connection:
-            asyncio.create_task(notify_presence_change(user_id, "offline"))
+            task = asyncio.create_task(notify_presence_change(user_id, "offline"))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
         logger.info(f"WebSocket disconnected: user_id={user_id}")
 
@@ -570,7 +591,7 @@ async def handle_send_message(websocket: WebSocket, user_id: str, message: dict,
         db.rollback()
         logger.error(f"Failed to send message: {e}", exc_info=True)
         await manager.send_to_connection(
-            websocket, {"type": "error", "code": "MESSAGE_SEND_FAILED", "message": f"Failed to send message: {str(e)}"}
+            websocket, {"type": "error", "code": "MESSAGE_SEND_FAILED", "message": f"Failed to send message: {e!s}"}
         )
 
 

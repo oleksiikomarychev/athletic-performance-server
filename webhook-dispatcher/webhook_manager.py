@@ -5,12 +5,29 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from typing import Any
+from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from database import db_manager
 from models import WebhookSubscription
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 logger = logging.getLogger(__name__)
+
+
+def _owner_uuid(owner_id: str) -> UUID:
+    """Normalize an owner_id (UUID or Firebase UID) to deterministic UUID."""
+    try:
+        return UUID(str(owner_id))
+    except (ValueError, AttributeError):
+        return uuid5(NAMESPACE_DNS, f"firebase:{owner_id}")
+
+
+def _owner_identifiers(owner_id: str) -> set[str]:
+    """Return all canonical string representations of an owner_id (raw + normalized UUID)."""
+    raw = str(owner_id).strip()
+    if not raw:
+        return set()
+    return {raw, str(_owner_uuid(raw))}
 
 
 class WebhookManager:
@@ -23,7 +40,7 @@ class WebhookManager:
         self._cache_ttl: int = 60  # Cache for 60 seconds
 
     def get_active_subscriptions(self, service: str) -> list[WebhookSubscription]:
-        """Get all active webhook subscriptions for a service."""
+        """Get all active webhook subscriptions with a valid owner_id for a service."""
         cache_key = f"subscriptions_{service}"
         now = datetime.now(UTC)
 
@@ -45,10 +62,12 @@ class WebhookManager:
                 return []
 
             with session_cm as session:
-                # Query active subscriptions
+                # Query active subscriptions with a valid owner_id (ignore legacy ownerless rows)
                 stmt = select(WebhookSubscription).where(
                     WebhookSubscription.service == service,
                     WebhookSubscription.active == "true",
+                    WebhookSubscription.owner_id.is_not(None),
+                    WebhookSubscription.owner_id != "",
                 )
 
                 # Filter out expired leases
@@ -90,14 +109,98 @@ class WebhookManager:
         logger.info("Found %d matching webhooks for event %s", len(matches), event_type)
         return matches
 
+    def _is_channel_member(self, channel_id: str, owner_id: str) -> bool:
+        """Verify active channel membership for owner_id in messaging database (fail-closed)."""
+        try:
+            channel_uuid = UUID(str(channel_id))
+        except (ValueError, TypeError):
+            return False
+
+        owner_uuid = _owner_uuid(owner_id)
+        try:
+            with db_manager.messaging_session() as session:
+                row = session.execute(
+                    text(
+                        "SELECT 1 FROM channel_members "
+                        "WHERE channel_id = :channel_id AND user_id = :user_id AND left_at IS NULL "
+                        "LIMIT 1"
+                    ),
+                    {"channel_id": channel_uuid, "user_id": owner_uuid},
+                ).first()
+                return row is not None
+        except Exception as exc:
+            logger.warning(
+                "Failed to verify channel membership for channel=%s owner=%s: %s",
+                channel_id,
+                owner_id,
+                exc,
+            )
+            return False
+
+    def _is_authorized_for_event(
+        self,
+        subscription: WebhookSubscription,
+        event_type: str,
+        payload: dict[str, Any],
+        owner_id: str,
+    ) -> bool:
+        """Enforce access boundaries so private social posts and foreign messaging channels never leak."""
+        owner_ids = _owner_identifiers(owner_id)
+        if not owner_ids:
+            return False
+
+        if subscription.service == "social":
+            is_post_event = event_type.startswith("post.")
+            if is_post_event or "scope" in payload:
+                scope = payload.get("scope")
+                if scope != "public":
+                    author_candidates: set[str] = set()
+                    for key in ("author_id", "firebase_uid"):
+                        val = payload.get(key)
+                        if val is not None:
+                            author_candidates.add(str(val))
+                    return bool(owner_ids & author_candidates)
+            return True
+
+        if subscription.service == "messaging":
+            explicit_participants: set[str] = set()
+            for list_key in ("members", "participant_ids"):
+                raw_list = payload.get(list_key)
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if item is not None:
+                            explicit_participants.add(str(item))
+            for scalar_key in ("sender_id", "user_id", "added_by", "created_by", "recipient_id"):
+                val = payload.get(scalar_key)
+                if val is not None:
+                    explicit_participants.add(str(val))
+
+            if owner_ids & explicit_participants:
+                return True
+
+            channel_id = payload.get("channel_id")
+            if channel_id is not None:
+                return self._is_channel_member(str(channel_id), owner_id)
+
+            return False
+
+        return False
+
     def _matches_subscription(
         self,
         subscription: WebhookSubscription,
         event_type: str,
         payload: dict[str, Any],
     ) -> bool:
-        """Check if an event matches a webhook subscription's events and filters."""
+        """Check if an event matches a webhook subscription's owner, access rules, events, and filters."""
+        owner_id = (getattr(subscription, "owner_id", None) or "").strip()
+        if not owner_id:
+            return False
+
         if not subscription.events or event_type not in subscription.events:
+            return False
+
+        if not self._is_authorized_for_event(subscription, event_type, payload, owner_id):
             return False
 
         filters: dict[str, Any] = subscription.filters or {}
@@ -131,7 +234,7 @@ class WebhookManager:
     def _build_delivery_payload(
         self,
         event: dict[str, Any],
-        subscription: WebhookSubscription,  # noqa: ARG002
+        subscription: WebhookSubscription,
     ) -> dict[str, Any]:
         """Build the payload dictionary to be delivered to the webhook."""
         return {
