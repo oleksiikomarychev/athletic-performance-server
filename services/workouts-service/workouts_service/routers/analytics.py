@@ -1042,6 +1042,36 @@ async def get_workout_history_analytics(
     if unique_wids:
         await asyncio.gather(*[_fetch_for_wid(wid) for wid in unique_wids])
 
+    need_defs = include_meta or any(
+        layer.startswith("muscle:") or layer.startswith("muscle_group:") for layer in parsed_layers
+    )
+    if need_defs:
+        exercise_ids: set[int] = set()
+        for insts in instances_by_wid.values():
+            for inst in insts:
+                ex_id_raw = inst.get("exercise_list_id")
+                try:
+                    ex_id = int(ex_id_raw) if ex_id_raw is not None else None
+                except (TypeError, ValueError):
+                    ex_id = None
+                if ex_id is not None:
+                    exercise_ids.add(ex_id)
+
+        if exercise_ids:
+            exercise_defs = await _fetch_exercise_definitions(exercise_ids, user_id)
+            if exercise_defs:
+                for insts in instances_by_wid.values():
+                    for inst in insts:
+                        if inst.get("exercise_definition"):
+                            continue
+                        ex_id_raw = inst.get("exercise_list_id")
+                        try:
+                            ex_id = int(ex_id_raw) if ex_id_raw is not None else None
+                        except (TypeError, ValueError):
+                            ex_id = None
+                        if ex_id is not None and ex_id in exercise_defs:
+                            inst["exercise_definition"] = exercise_defs[ex_id]
+
     exercise_labels: dict[str, str] = {}
     available_muscles: set[str] = set()
     available_muscle_groups: set[str] = set()
@@ -1066,10 +1096,10 @@ async def get_workout_history_analytics(
                 if isinstance(mg, str) and mg:
                     available_muscle_groups.add(mg)
 
-                for m in (ex_def.get("target_muscles") or []):
+                for m in ex_def.get("target_muscles") or []:
                     if isinstance(m, str) and m:
                         available_muscles.add(m)
-                for m in (ex_def.get("synergist_muscles") or []):
+                for m in ex_def.get("synergist_muscles") or []:
                     if isinstance(m, str) and m:
                         available_muscles.add(m)
 
@@ -1115,6 +1145,7 @@ async def get_workout_history_analytics(
 
     meta: dict[str, Any] | None = None
     if include_meta:
+
         def _sorted_layers(src: dict[str, float]) -> list[tuple[str, float]]:
             pairs = list(src.items())
             pairs.sort(key=lambda x: x[1], reverse=True)
@@ -1135,10 +1166,7 @@ async def get_workout_history_analytics(
             "available_muscles": sorted(available_muscles),
             "available_muscle_groups": sorted(available_muscle_groups),
             "requested_layers": parsed_layers,
-            "actual_layers": [
-                {"layer": k, "volume_sum": float(v)}
-                for k, v in _sorted_layers(actual_layer_totals)
-            ],
+            "actual_layers": [{"layer": k, "volume_sum": float(v)} for k, v in _sorted_layers(actual_layer_totals)],
             "exercise_labels": exercise_labels,
         }
 
@@ -1408,9 +1436,9 @@ async def get_plan_analytics(
                                     s.volume
                                 )
                             if s.working_weight is not None:
-                                planned_muscle_group_weight_sum[mg] = (
-                                    planned_muscle_group_weight_sum.get(mg, 0.0) + float(s.working_weight)
-                                )
+                                planned_muscle_group_weight_sum[mg] = planned_muscle_group_weight_sum.get(
+                                    mg, 0.0
+                                ) + float(s.working_weight)
                                 planned_muscle_group_weight_den[mg] = planned_muscle_group_weight_den.get(mg, 0.0) + 1.0
                             if s.volume is not None and s.working_weight is not None:
                                 planned_muscle_group_tonnage[mg] = planned_muscle_group_tonnage.get(mg, 0.0) + float(
@@ -1444,7 +1472,7 @@ async def get_plan_analytics(
                         raw_synergists = d.get("synergist_muscles") or []
                         target_muscles = [m for m in raw_target if isinstance(m, str) and m]
                         synergist_muscles = [m for m in raw_synergists if isinstance(m, str) and m]
-                        if (target_muscles or synergist_muscles):
+                        if target_muscles or synergist_muscles:
                             muscles_weights: list[tuple[str, float]] = []
                             for m in target_muscles:
                                 muscles_weights.append((m, 1.0))
@@ -1473,14 +1501,10 @@ async def get_plan_analytics(
                                             planned_muscle_weight_sum[m] = (
                                                 planned_muscle_weight_sum.get(m, 0.0) + weight_contrib
                                             )
-                                            planned_muscle_weight_den[m] = (
-                                                planned_muscle_weight_den.get(m, 0.0) + frac
-                                            )
+                                            planned_muscle_weight_den[m] = planned_muscle_weight_den.get(m, 0.0) + frac
                                         if s.working_weight is not None:
                                             ton_contrib = share * float(s.working_weight)
-                                            planned_muscle_tonnage[m] = (
-                                                planned_muscle_tonnage.get(m, 0.0) + ton_contrib
-                                            )
+                                            planned_muscle_tonnage[m] = planned_muscle_tonnage.get(m, 0.0) + ton_contrib
 
                                     if s.working_weight is not None:
                                         inten_eff = None
@@ -1490,9 +1514,10 @@ async def get_plan_analytics(
                                         except (TypeError, ValueError):
                                             inten_eff = None
                                         if inten_eff is not None and inten_eff > 0:
-                                            planned_muscle_e1rm_sum[m] = planned_muscle_e1rm_sum.get(m, 0.0) + (
-                                                float(s.working_weight) / (inten_eff / 100.0)
-                                            ) * frac
+                                            planned_muscle_e1rm_sum[m] = (
+                                                planned_muscle_e1rm_sum.get(m, 0.0)
+                                                + (float(s.working_weight) / (inten_eff / 100.0)) * frac
+                                            )
                                             planned_muscle_e1rm_den[m] = planned_muscle_e1rm_den.get(m, 0.0) + frac
 
         metrics = {
@@ -1566,9 +1591,7 @@ async def get_plan_analytics(
                     )
                 elif layer.startswith("muscle_group:"):
                     name = layer.split(":", 1)[1]
-                    metrics[_layer_metric_key(layer, "volume_sum")] = float(
-                        planned_muscle_group_volume.get(name, 0.0)
-                    )
+                    metrics[_layer_metric_key(layer, "volume_sum")] = float(planned_muscle_group_volume.get(name, 0.0))
                     metrics[_layer_metric_key(layer, "sets_count")] = float(planned_muscle_group_sets.get(name, 0.0))
                     sets = float(planned_muscle_group_sets.get(name, 0.0))
                     metrics[_layer_metric_key(layer, "reps_per_set_avg")] = (
@@ -1597,9 +1620,7 @@ async def get_plan_analytics(
         if include_meta:
             for ex_id, agg in per_exercise.items():
                 layer = f"exercise:{ex_id}"
-                planned_layer_totals[layer] = (
-                    planned_layer_totals.get(layer, 0.0) + float(agg.get("volume_sum", 0.0))
-                )
+                planned_layer_totals[layer] = planned_layer_totals.get(layer, 0.0) + float(agg.get("volume_sum", 0.0))
             for name, v in planned_muscle_volume.items():
                 layer = f"muscle:{name}"
                 planned_layer_totals[layer] = planned_layer_totals.get(layer, 0.0) + float(v)
@@ -1631,6 +1652,7 @@ async def get_plan_analytics(
 
     meta: dict[str, Any] | None = None
     if include_meta:
+
         def _sorted_layers(src: dict[str, float]) -> list[tuple[str, float]]:
             pairs = list(src.items())
             pairs.sort(key=lambda x: x[1], reverse=True)
@@ -1650,10 +1672,10 @@ async def get_plan_analytics(
             mg = payload.get("muscle_group")
             if isinstance(mg, str) and mg:
                 available_muscle_groups.add(mg)
-            for m in (payload.get("target_muscles") or []):
+            for m in payload.get("target_muscles") or []:
                 if isinstance(m, str) and m:
                     available_muscles.add(m)
-            for m in (payload.get("synergist_muscles") or []):
+            for m in payload.get("synergist_muscles") or []:
                 if isinstance(m, str) and m:
                     available_muscles.add(m)
 
@@ -1673,13 +1695,9 @@ async def get_plan_analytics(
             "available_muscle_groups": sorted(available_muscle_groups),
             "requested_layers": parsed_layers,
             "planned_layers": [
-                {"layer": k, "volume_sum": float(v)}
-                for k, v in _sorted_layers(planned_layer_totals)[:top_layers_limit]
+                {"layer": k, "volume_sum": float(v)} for k, v in _sorted_layers(planned_layer_totals)[:top_layers_limit]
             ],
-            "actual_layers": [
-                {"layer": k, "volume_sum": float(v)}
-                for k, v in _sorted_layers(actual_layer_totals)
-            ],
+            "actual_layers": [{"layer": k, "volume_sum": float(v)} for k, v in _sorted_layers(actual_layer_totals)],
             "exercise_labels": exercise_label_map,
         }
 
