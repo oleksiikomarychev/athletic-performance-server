@@ -75,6 +75,8 @@ async def list_users(
 
     if coach:
         coaching_conditions.append(UserCoachingProfile.enabled.is_(True))
+        coaching_conditions.append(UserCoachingProfile.stripe_connect_account_id.is_not(None))
+        coaching_conditions.append(UserCoachingProfile.stripe_connect_account_id != "")
 
     if specializations:
         norm_specs = [s.strip().lower() for s in specializations if s and s.strip()]
@@ -131,6 +133,8 @@ async def search_coaches_catalog(
         UserCoachingProfile.enabled.is_(True),
         UserCoachingProfile.rate_amount_minor.is_not(None),
         UserCoachingProfile.rate_amount_minor > 0,
+        UserCoachingProfile.stripe_connect_account_id.is_not(None),
+        UserCoachingProfile.stripe_connect_account_id != "",
     ]
 
     q_clean = (q or "").strip()

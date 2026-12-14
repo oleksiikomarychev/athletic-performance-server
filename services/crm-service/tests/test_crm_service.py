@@ -369,3 +369,28 @@ def test_get_my_athletes_analytics(test_client):
         data = resp.json()
         assert data["coach_id"] == "test-user-123"
         assert data["total_athletes"] == 0
+
+
+def test_stripe_adapter_cancel_subscription_modes():
+    """Verify StripeBillingAdapter.cancel_subscription handles missing config, idempotency, and provider errors."""
+    import stripe
+    from crm_service.services.billing_service import StripeBillingAdapter
+
+    no_key_adapter = StripeBillingAdapter(secret_key="")
+    with pytest.raises(HTTPException) as exc_503:
+        no_key_adapter.cancel_subscription(external_subscription_id="sub_1")
+    assert exc_503.value.status_code == 503
+
+    adapter = StripeBillingAdapter(secret_key="sk_test_123")
+
+    # Already canceled / resource_missing is idempotent
+    err_missing = stripe.InvalidRequestError("No such subscription: sub_gone", param=None, code="resource_missing")
+    with patch("crm_service.services.billing_service.stripe.Subscription.cancel", side_effect=err_missing):
+        adapter.cancel_subscription(external_subscription_id="sub_gone")
+
+    # Other Stripe invalid request or network error raises 502
+    err_other = stripe.InvalidRequestError("Invalid parameter", param="id", code="invalid_request_error")
+    with patch("crm_service.services.billing_service.stripe.Subscription.cancel", side_effect=err_other):
+        with pytest.raises(HTTPException) as exc_502:
+            adapter.cancel_subscription(external_subscription_id="sub_bad")
+        assert exc_502.value.status_code == 502

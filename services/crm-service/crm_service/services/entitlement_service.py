@@ -96,6 +96,8 @@ class BillingProviderAdapter(Protocol):
 
     def parse_webhook(self, *, payload: bytes, signature: str | None) -> BillingDomainEvent | None: ...
 
+    def cancel_subscription(self, *, external_subscription_id: str) -> None: ...
+
 
 async def has_active_entitlement_for_link(
     db: AsyncSession,

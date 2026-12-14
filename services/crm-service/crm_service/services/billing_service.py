@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
@@ -180,6 +182,47 @@ class StripeBillingAdapter:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload") from exc
 
         return self.translate_event(event)
+
+    def cancel_subscription(self, *, external_subscription_id: str) -> None:
+        """Cancel a recurring Stripe subscription immediately without issuing a refund."""
+        if not self.secret_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Payment provider is not configured",
+            )
+
+        stripe.api_key = self.secret_key
+        try:
+            stripe.Subscription.cancel(external_subscription_id)
+        except stripe.InvalidRequestError as exc:  # type: ignore[attr-defined]
+            msg = str(exc).lower()
+            code = getattr(exc, "code", None)
+            if code == "resource_missing" or "no such subscription" in msg or "already canceled" in msg:
+                logger.warning(
+                    "billing_cancel_subscription_already_canceled",
+                    subscription_id=external_subscription_id,
+                    error=str(exc),
+                )
+                return
+            logger.error(
+                "billing_cancel_subscription_invalid_request",
+                subscription_id=external_subscription_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to cancel subscription with payment provider",
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "billing_cancel_subscription_failed",
+                subscription_id=external_subscription_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to cancel subscription with payment provider",
+            ) from exc
 
     def translate_event(self, event: dict) -> BillingDomainEvent | None:
         """Translate a verified Stripe event dict into a provider-agnostic BillingDomainEvent."""
@@ -400,3 +443,56 @@ async def create_checkout_session_for_link(
         "currency": checkout.currency,
         "amount_minor": checkout.amount_minor,
     }
+
+
+def get_billing_adapter(provider: str) -> BillingProviderAdapter | None:
+    """Resolve the billing adapter for a given entitlement provider."""
+    normalized = (provider or "").strip().lower()
+    if normalized == "stripe":
+        return StripeBillingAdapter()
+    return None
+
+
+async def cancel_active_subscriptions_for_link(
+    db: AsyncSession,
+    *,
+    link_id: int,
+    now: datetime | None = None,
+    adapter_factory: Callable[[str], BillingProviderAdapter | None] | None = None,
+) -> list[CoachingEntitlement]:
+    """Cancel any live recurring provider subscriptions for a link before ending it."""
+    current = now or _utcnow()
+    stmt = (
+        select(CoachingEntitlement)
+        .where(
+            CoachingEntitlement.link_id == link_id,
+            CoachingEntitlement.status.in_(("active", "grace_period", "canceled_at_period_end")),
+        )
+        .order_by(CoachingEntitlement.created_at.desc(), CoachingEntitlement.id.desc())
+    )
+    entitlements = list((await db.execute(stmt)).scalars().all())
+    resolve_adapter = adapter_factory or get_billing_adapter
+
+    for ent in entitlements:
+        if ent.external_subscription_id:
+            adapter = resolve_adapter(ent.provider)
+            if adapter is not None:
+                await asyncio.to_thread(
+                    adapter.cancel_subscription,
+                    external_subscription_id=ent.external_subscription_id,
+                )
+            elif ent.provider != "manual":
+                logger.warning(
+                    "billing_cancel_subscription_no_adapter",
+                    link_id=link_id,
+                    entitlement_id=ent.id,
+                    provider=ent.provider,
+                    subscription_id=ent.external_subscription_id,
+                )
+        ent.status = "expired"
+        ent.cancel_at_period_end = True
+        ent.grace_until = None
+        ent.last_provider_event_at = current
+        ent.updated_at = current
+
+    return entitlements

@@ -281,6 +281,14 @@ async def create_link(
             status_code=status.HTTP_409_CONFLICT,
             detail="Coach is not available for coaching",
         )
+    billing_ready = coaching.get("billing_ready")
+    if billing_ready is None:
+        billing_ready = bool(coaching.get("stripe_connect_account_id"))
+    if not billing_ready:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Coach payout account is not configured",
+        )
 
     note_value = payload.note.strip() if payload.note and payload.note.strip() else None
     expires_at = now + timedelta(days=max(1, settings.LINK_PENDING_TTL_DAYS))
@@ -785,6 +793,9 @@ async def update_link_status(
             )
     elif old_status == CoachAthleteStatus.active.value:
         if target == CoachAthleteStatus.ended:
+            from .billing_service import cancel_active_subscriptions_for_link
+
+            await cancel_active_subscriptions_for_link(db, link_id=link.id, now=now)
             link.status = CoachAthleteStatus.ended.value
             link.ended_at = now
             link.expires_at = None

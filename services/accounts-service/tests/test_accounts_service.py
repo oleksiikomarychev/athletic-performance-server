@@ -488,6 +488,7 @@ async def test_coaches_catalog_bayesian_ranking_and_facets():
             specializations=["powerlifting"],
             languages=["en"],
             rate_amount_minor=5000,
+            stripe_connect_account_id="acct_one",
             average_rating=5.0,
             review_count=1,
             created_at=now,
@@ -508,6 +509,7 @@ async def test_coaches_catalog_bayesian_ranking_and_facets():
             specializations=["powerlifting", "hypertrophy"],
             languages=["en", "uk"],
             rate_amount_minor=7500,
+            stripe_connect_account_id="acct_twenty",
             average_rating=4.9,
             review_count=20,
             created_at=now,
@@ -533,6 +535,38 @@ async def test_coaches_catalog_bayesian_ranking_and_facets():
 
     resp_rec = await users_service.search_coaches_catalog(mock_db, sort_by="recommended", now=now)
     assert [i.user_id for i in resp_rec.items] == ["coach_twenty", "coach_one"]
+
+
+@pytest.mark.asyncio
+async def test_coaches_catalog_and_list_require_payout_account():
+    """Storefront queries (catalog and coach=true directory) must require non-empty stripe_connect_account_id."""
+    from sqlalchemy.dialects import postgresql
+
+    executed_sql: list[str] = []
+
+    async def _capture_execute(stmt):
+        executed_sql.append(str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})))
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.unique.return_value.all.return_value = []
+        return mock_result
+
+    mock_db = AsyncMock()
+    mock_db.execute.side_effect = _capture_execute
+
+    await users_service.search_coaches_catalog(mock_db)
+    await users_service.list_users(mock_db, coach=True)
+    await users_service.list_users(mock_db, coach=False)
+
+    assert len(executed_sql) == 3
+    catalog_sql, coaches_list_sql, all_users_sql = executed_sql
+    catalog_where = catalog_sql.split("WHERE ", 1)[1]
+    coaches_list_where = coaches_list_sql.split("WHERE ", 1)[1]
+    all_users_where = all_users_sql.split("WHERE ", 1)[1]
+    assert "stripe_connect_account_id IS NOT NULL" in catalog_where
+    assert "stripe_connect_account_id !=" in catalog_where
+    assert "stripe_connect_account_id IS NOT NULL" in coaches_list_where
+    assert "stripe_connect_account_id !=" in coaches_list_where
+    assert "stripe_connect_account_id" not in all_users_where
 
 
 def test_update_coaching_rating_crm(test_client):
