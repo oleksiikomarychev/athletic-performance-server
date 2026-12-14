@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from channels import router as channels_router
 from config import settings
+from device_tokens import router as device_tokens_router
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from idempotency import IdempotencyMiddleware
@@ -57,6 +58,7 @@ app.include_router(channels_router)
 app.include_router(messages_router)
 app.include_router(presence_router)
 app.include_router(webhooks_router)
+app.include_router(device_tokens_router)
 
 
 # WebSocket endpoint

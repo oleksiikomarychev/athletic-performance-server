@@ -1499,7 +1499,7 @@ async def get_workout_metrics(
 async def create_food_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.post_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/food",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1509,7 +1509,7 @@ async def create_food_gateway(request: Request):
 async def get_food_gateway(food_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/food/{food_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
             headers=request.headers,
         )
 
@@ -1518,7 +1518,7 @@ async def get_food_gateway(food_id: int, request: Request):
 async def get_all_food_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/food",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food",
             headers=request.headers,
         )
 
@@ -1527,7 +1527,7 @@ async def get_all_food_gateway(request: Request):
 async def update_food_gateway(food_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.put_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/food/{food_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1537,7 +1537,7 @@ async def update_food_gateway(food_id: int, request: Request):
 async def delete_food_gateway(food_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.delete(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/food/{food_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
             headers=request.headers,
         )
 
@@ -1546,7 +1546,7 @@ async def delete_food_gateway(food_id: int, request: Request):
 async def create_supplement_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.post_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/supplement",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1556,7 +1556,7 @@ async def create_supplement_gateway(request: Request):
 async def get_supplement_gateway(supplement_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/supplement/{supplement_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
             headers=request.headers,
         )
 
@@ -1565,7 +1565,7 @@ async def get_supplement_gateway(supplement_id: int, request: Request):
 async def get_all_supplements_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/supplement",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement",
             headers=request.headers,
         )
 
@@ -1574,7 +1574,7 @@ async def get_all_supplements_gateway(request: Request):
 async def update_supplement_gateway(supplement_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.put_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/supplement/{supplement_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1584,7 +1584,7 @@ async def update_supplement_gateway(supplement_id: int, request: Request):
 async def delete_supplement_gateway(supplement_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.delete(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/supplement/{supplement_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
             headers=request.headers,
         )
 
@@ -1593,7 +1593,7 @@ async def delete_supplement_gateway(supplement_id: int, request: Request):
 async def create_medication_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.post_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/medication",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1603,7 +1603,7 @@ async def create_medication_gateway(request: Request):
 async def get_medication_gateway(medication_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/medication/{medication_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
             headers=request.headers,
         )
 
@@ -1612,7 +1612,7 @@ async def get_medication_gateway(medication_id: int, request: Request):
 async def get_all_medications_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/medication",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication",
             headers=request.headers,
         )
 
@@ -1621,7 +1621,7 @@ async def get_all_medications_gateway(request: Request):
 async def update_medication_gateway(medication_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.put_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/medication/{medication_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1631,7 +1631,7 @@ async def update_medication_gateway(medication_id: int, request: Request):
 async def delete_medication_gateway(medication_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.delete(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/medication/{medication_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
             headers=request.headers,
         )
 
@@ -1640,7 +1640,7 @@ async def delete_medication_gateway(medication_id: int, request: Request):
 async def create_session_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.post_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1650,16 +1650,16 @@ async def create_session_gateway(request: Request):
 async def get_session_gateway(session_id: str, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/{session_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
             headers=request.headers,
         )
 
 
 @workouts_router.get("/supplements/session/user/{user_id}")
-async def get_sessions_by_user_id_gateway(user_id: int, request: Request):
+async def get_sessions_by_user_id_gateway(user_id: str, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/user/{user_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/user/{user_id}",
             headers=request.headers,
         )
 
@@ -1668,7 +1668,7 @@ async def get_sessions_by_user_id_gateway(user_id: int, request: Request):
 async def get_session_by_workout_id_gateway(workout_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/workout/{workout_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/workout/{workout_id}",
             headers=request.headers,
         )
 
@@ -1677,7 +1677,7 @@ async def get_session_by_workout_id_gateway(workout_id: int, request: Request):
 async def get_session_by_applied_plan_workout_id_gateway(applied_plan_workout_id: int, request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/applied-plan-workout/{applied_plan_workout_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/applied-plan-workout/{applied_plan_workout_id}",
             headers=request.headers,
         )
 
@@ -1686,7 +1686,7 @@ async def get_session_by_applied_plan_workout_id_gateway(applied_plan_workout_id
 async def get_all_sessions_gateway(request: Request):
     async with ServiceClient() as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session",
             headers=request.headers,
         )
 
@@ -1695,7 +1695,7 @@ async def get_all_sessions_gateway(request: Request):
 async def update_session_gateway(session_id: str, request: Request):
     async with ServiceClient() as client:
         return await client.put_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/{session_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
             headers=request.headers,
             body=await request.json(),
         )
@@ -1705,6 +1705,27 @@ async def update_session_gateway(session_id: str, request: Request):
 async def delete_session_gateway(session_id: str, request: Request):
     async with ServiceClient() as client:
         return await client.delete(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/supplements/session/{session_id}",
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
             headers=request.headers,
         )
+
+
+@workouts_router.get("/supplements/target")
+async def get_nutrition_target_gateway(request: Request) -> Response:
+    headers = gateway_main._forward_headers(request)
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/target"
+    return await gateway_main._proxy_request(request, target_url, headers)
+
+
+@workouts_router.put("/supplements/target")
+async def upsert_nutrition_target_gateway(request: Request) -> Response:
+    headers = gateway_main._forward_headers(request)
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/target"
+    return await gateway_main._proxy_request(request, target_url, headers)
+
+
+@workouts_router.get("/supplements/overview")
+async def get_nutrition_overview_gateway(request: Request) -> Response:
+    headers = gateway_main._forward_headers(request)
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/overview"
+    return await gateway_main._proxy_request(request, target_url, headers)

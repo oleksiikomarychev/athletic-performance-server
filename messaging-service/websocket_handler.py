@@ -3,21 +3,62 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
+import os
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import database
 from config import settings
-from database import SessionLocal
-from fastapi import Query, WebSocket, WebSocketDisconnect
+from fastapi import WebSocket, WebSocketDisconnect
 from models import Channel, ChannelMember, Message
 from outbox import create_outbox_event
 from presence import delete_user_presence, get_redis_client, set_user_presence, update_user_presence_ttl
 from sqlalchemy.orm import Session
 from utils import firebase_uid_to_uuid
 
+try:
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token as google_id_token
+except ImportError:  # pragma: no cover - optional runtime guard
+    google_requests = None
+    google_id_token = None
+
 logger = logging.getLogger(__name__)
+
+_firebase_request = google_requests.Request() if google_requests is not None else None
+
+
+def _verify_firebase_token_sync(token: str) -> str | None:
+    """Synchronously verify a Firebase ID token and extract its user ID."""
+    if not token or google_id_token is None or _firebase_request is None:
+        return None
+    firebase_project_id = settings.firebase_project_id or os.getenv("FIREBASE_PROJECT_ID")
+    try:
+        claims = google_id_token.verify_firebase_token(token, _firebase_request)
+        firebase_info = claims.get("firebase") or {}
+        project_id = firebase_info.get("project_id")
+        if firebase_project_id and project_id and project_id != firebase_project_id:
+            logger.warning(
+                "Firebase token project_id mismatch: got=%s expected=%s",
+                project_id,
+                firebase_project_id,
+            )
+            return None
+        raw_uid = claims.get("uid") or claims.get("sub")
+        if not raw_uid:
+            return None
+        return str(raw_uid)
+    except Exception as exc:  # pragma: no cover - best-effort logging
+        logger.warning("Firebase token verification failed: %s", exc)
+        return None
+
+
+async def _verify_firebase_token(token: str) -> str | None:
+    """Verify a Firebase ID token in a worker thread."""
+    return await asyncio.to_thread(_verify_firebase_token_sync, token)
 
 
 class ConnectionManager:
@@ -51,8 +92,11 @@ class ConnectionManager:
         self.connection_users[websocket] = user_id
         self.connection_heartbeats[websocket] = datetime.utcnow()
 
-        # Set user presence
-        set_user_presence(UUID(user_id), "online")
+        # Set user presence (best-effort if Redis unavailable)
+        try:
+            set_user_presence(UUID(user_id), "online")
+        except Exception as exc:
+            logger.warning("Failed to set user presence for %s: %s", user_id, exc)
 
         # Notify presence change if this is the first connection
         if is_first_connection:
@@ -81,8 +125,11 @@ class ConnectionManager:
             # Clean up empty sets
             if not self.user_connections[user_id]:
                 del self.user_connections[user_id]
-                # Delete presence if no more connections
-                delete_user_presence(UUID(user_id))
+                # Delete presence if no more connections (best-effort)
+                try:
+                    delete_user_presence(UUID(user_id))
+                except Exception as exc:
+                    logger.warning("Failed to delete user presence for %s: %s", user_id, exc)
 
         # Remove from all channel rooms
         for channel_id, connections in list(self.channel_rooms.items()):
@@ -157,10 +204,13 @@ class ConnectionManager:
         """Update the last heartbeat timestamp for a connection."""
         self.connection_heartbeats[websocket] = datetime.utcnow()
 
-        # Update presence TTL
+        # Update presence TTL (best-effort)
         user_id = self.connection_users.get(websocket)
         if user_id:
-            update_user_presence_ttl(UUID(user_id))
+            try:
+                update_user_presence_ttl(UUID(user_id))
+            except Exception as exc:
+                logger.warning("Failed to update presence TTL for %s: %s", user_id, exc)
 
     def get_stale_connections(self) -> list[WebSocket]:
         """Get connections that haven't sent a heartbeat within the timeout period."""
@@ -185,17 +235,18 @@ manager = ConnectionManager()
 
 
 def get_db_session() -> Session:
-    """Get a database session."""
-    return SessionLocal()
+    """Get a database session dynamically so test monkeypatches apply."""
+    return database.SessionLocal()
 
 
 def check_channel_membership(db: Session, channel_id: UUID, user_id: str) -> bool:
     """Check if user is a member of the channel."""
+    user_uuid = firebase_uid_to_uuid(user_id)
     member = (
         db.query(ChannelMember)
         .filter(
             ChannelMember.channel_id == channel_id,
-            ChannelMember.user_id == UUID(user_id),
+            ChannelMember.user_id == user_uuid,
             ChannelMember.left_at.is_(None),
         )
         .first()
@@ -204,31 +255,72 @@ def check_channel_membership(db: Session, channel_id: UUID, user_id: str) -> boo
     return member is not None
 
 
-async def handle_websocket(websocket: WebSocket, user_id: str | None = Query(None)):
+def build_ws_message_payload(message: Message) -> dict:
+    """Build unified WebSocket message event payload compatible with REST MessageResponse."""
+    created_iso = message.created_at.isoformat() if message.created_at else datetime.utcnow().isoformat()
+    return {
+        "type": "message",
+        "id": str(message.id),
+        "message_id": str(message.id),
+        "channel_id": str(message.channel_id),
+        "sender_id": str(message.sender_id),
+        "content": message.content,
+        "kind": message.kind,
+        "created_at": created_iso,
+        "timestamp": created_iso,
+    }
+
+
+async def broadcast_channel_message(message: Message) -> None:
+    """Broadcast a persisted Message to all sockets currently joined to its channel."""
+    await manager.broadcast_to_channel(
+        str(message.channel_id),
+        build_ws_message_payload(message),
+    )
+
+
+async def handle_websocket(websocket: WebSocket, user_id: str | None = None):
     """Handle WebSocket connection for messaging.
 
-    Args:
-        websocket: WebSocket connection
-        user_id: User ID from query parameter or X-User-Id header
+    Authenticates via Firebase JWT (?token=), trusted X-Internal-Secret + X-User-Id,
+    or explicit opt-in WS_ALLOW_UNVERIFIED_USER_ID, then normalizes the user ID via
+    firebase_uid_to_uuid() to match REST membership rows.
     """
-    # Extract user_id from query parameter or header
-    if not user_id:
-        # Try to get from headers
-        user_id = websocket.headers.get("x-user-id")
+    raw_user_id: str | None = None
 
-    if not user_id:
-        await websocket.close(code=4001, reason="Unauthorized: user_id required")
+    token = websocket.query_params.get("token")
+    if token is not None:
+        raw_user_id = await _verify_firebase_token(token)
+        if not raw_user_id:
+            await websocket.close(code=4401, reason="Unauthorized: invalid token")
+            return
+    else:
+        x_internal_secret = websocket.headers.get("x-internal-secret")
+        x_user_id = websocket.headers.get("x-user-id")
+        if (
+            settings.internal_gateway_secret
+            and x_internal_secret
+            and hmac.compare_digest(x_internal_secret, settings.internal_gateway_secret)
+            and x_user_id
+        ):
+            raw_user_id = x_user_id
+        elif settings.ws_allow_unverified_user_id:
+            raw_user_id = user_id or websocket.query_params.get("user_id") or x_user_id
+
+    if not raw_user_id:
+        await websocket.close(code=4401, reason="Unauthorized")
         return
 
-    # Validate user_id format
     try:
-        UUID(user_id)
-    except ValueError:
-        await websocket.close(code=4001, reason="Unauthorized: invalid user_id format")
+        user_uuid = firebase_uid_to_uuid(raw_user_id)
+    except (ValueError, TypeError):
+        await websocket.close(code=4401, reason="Unauthorized: invalid user_id format")
         return
 
-    # Connect to manager
-    await manager.connect(websocket, user_id)
+    user_uuid_str = str(user_uuid)
+
+    # Connect to manager using normalized UUID string
+    await manager.connect(websocket, user_uuid_str)
 
     db = get_db_session()
 
@@ -254,19 +346,19 @@ async def handle_websocket(websocket: WebSocket, user_id: str | None = Query(Non
             message_type = message.get("type")
 
             if message_type == "heartbeat":
-                await handle_heartbeat(websocket, user_id, message)
+                await handle_heartbeat(websocket, user_uuid_str, message)
 
             elif message_type == "join_channel":
-                await handle_join_channel(websocket, user_id, message, db)
+                await handle_join_channel(websocket, user_uuid_str, message, db)
 
             elif message_type == "leave_channel":
-                await handle_leave_channel(websocket, user_id, message, db)
+                await handle_leave_channel(websocket, user_uuid_str, message, db)
 
             elif message_type == "send_message":
-                await handle_send_message(websocket, user_id, message, db)
+                await handle_send_message(websocket, user_uuid_str, message, db)
 
             elif message_type == "typing":
-                await handle_typing(websocket, user_id, message, db)
+                await handle_typing(websocket, user_uuid_str, message, db)
 
             else:
                 await manager.send_to_connection(
@@ -279,7 +371,7 @@ async def handle_websocket(websocket: WebSocket, user_id: str | None = Query(Non
                 )
 
     except WebSocketDisconnect:
-        logger.info(f"WebSocket disconnected normally: user_id={user_id}")
+        logger.info(f"WebSocket disconnected normally: user_id={user_uuid_str}")
 
     except Exception as e:
         logger.error(f"WebSocket error: {e}", exc_info=True)
@@ -330,15 +422,26 @@ async def handle_join_channel(websocket: WebSocket, user_id: str, message: dict,
         )
         return
 
-    # Join the channel room
-    manager.join_channel(websocket, channel_id)
+    # Join the channel room using canonical lowercase UUID string
+    channel_key = str(channel_uuid)
+    manager.join_channel(websocket, channel_key)
+
+    # Acknowledge join to the connecting client
+    await manager.send_to_connection(
+        websocket,
+        {
+            "type": "joined",
+            "channel_id": channel_key,
+            "user_id": user_id,
+        },
+    )
 
     # Notify other members
     await manager.broadcast_to_channel(
-        channel_id,
+        channel_key,
         {
             "type": "user_joined",
-            "channel_id": channel_id,
+            "channel_id": channel_key,
             "user_id": user_id,
             "timestamp": datetime.utcnow().isoformat(),
         },
@@ -356,13 +459,23 @@ async def handle_leave_channel(websocket: WebSocket, user_id: str, message: dict
         )
         return
 
+    try:
+        channel_key = str(UUID(channel_id))
+    except ValueError:
+        channel_key = channel_id
+
     # Leave the channel room
-    manager.leave_channel(websocket, channel_id)
+    manager.leave_channel(websocket, channel_key)
 
     # Notify other members
     await manager.broadcast_to_channel(
-        channel_id,
-        {"type": "user_left", "channel_id": channel_id, "user_id": user_id, "timestamp": datetime.utcnow().isoformat()},
+        channel_key,
+        {
+            "type": "user_left",
+            "channel_id": channel_key,
+            "user_id": user_id,
+            "timestamp": datetime.utcnow().isoformat(),
+        },
     )
 
 
@@ -407,24 +520,34 @@ async def handle_send_message(websocket: WebSocket, user_id: str, message: dict,
         return
 
     try:
+        sender_uuid = firebase_uid_to_uuid(user_id)
+        sender_uuid_str = str(sender_uuid)
+        channel_key = str(channel_uuid)
+
         # Create message in database
+        now = datetime.utcnow()
         new_message = Message(
+            id=uuid4(),
             channel_id=channel_uuid,
-            sender_id=UUID(user_id),
+            sender_id=sender_uuid,
             content=content,
             kind=kind,
             reply_to=None,
             attachments=[],
-            created_at=datetime.utcnow(),
+            created_at=now,
         )
 
         db.add(new_message)
 
+        channel = db.query(Channel).filter(Channel.id == channel_uuid).first()
+        if channel is not None:
+            channel.updated_at = now
+
         # Create outbox event
         event_payload = {
             "message_id": str(new_message.id),
-            "channel_id": channel_id,
-            "sender_id": user_id,
+            "channel_id": channel_key,
+            "sender_id": sender_uuid_str,
             "content_preview": content[:100] if len(content) > 100 else content,
             "kind": kind,
             "timestamp": datetime.utcnow().isoformat(),
@@ -441,18 +564,7 @@ async def handle_send_message(websocket: WebSocket, user_id: str, message: dict,
         db.refresh(new_message)
 
         # Broadcast to all channel members
-        await manager.broadcast_to_channel(
-            channel_id,
-            {
-                "type": "message",
-                "message_id": str(new_message.id),
-                "channel_id": channel_id,
-                "sender_id": user_id,
-                "content": content,
-                "kind": kind,
-                "timestamp": new_message.created_at.isoformat(),
-            },
-        )
+        await broadcast_channel_message(new_message)
 
     except Exception as e:
         db.rollback()
@@ -484,15 +596,20 @@ async def handle_typing(websocket: WebSocket, user_id: str, message: dict, db: S
     if not check_channel_membership(db, channel_uuid, user_id):
         return
 
-    # Store typing indicator in Redis with TTL
-    redis_client = get_redis_client()
-    typing_key = f"typing:{channel_id}:{user_id}"
-    redis_client.setex(typing_key, settings.typing_ttl, "1")
+    channel_key = str(channel_uuid)
+
+    # Store typing indicator in Redis with TTL (best-effort)
+    try:
+        redis_client = get_redis_client()
+        typing_key = f"typing:{channel_key}:{user_id}"
+        redis_client.setex(typing_key, settings.typing_ttl, "1")
+    except Exception as exc:
+        logger.warning("Failed to set typing indicator in Redis: %s", exc)
 
     # Broadcast typing indicator to other channel members
     await manager.broadcast_to_channel(
-        channel_id,
-        {"type": "typing", "channel_id": channel_id, "user_id": user_id, "timestamp": datetime.utcnow().isoformat()},
+        channel_key,
+        {"type": "typing", "channel_id": channel_key, "user_id": user_id, "timestamp": datetime.utcnow().isoformat()},
         exclude=websocket,
     )
 

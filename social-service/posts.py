@@ -1,4 +1,5 @@
 """Posts API endpoints."""
+
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -7,7 +8,7 @@ from database import get_db
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from models import Comment, Follow, Post, Reaction
 from outbox import create_outbox_event
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from utils import parse_user_id, utcnow
@@ -90,6 +91,31 @@ class PostCreate(BaseModel):
         return v
 
 
+class PostUpdate(BaseModel):
+    """Request model for updating an existing post."""
+
+    content: str | None = Field(None, min_length=1, max_length=5000)
+    scope: str | None = Field(None, pattern="^(public|followers|private)$")
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, v: str | None) -> str | None:
+        """Validate content is not empty after stripping when provided."""
+        if v is not None:
+            stripped = v.strip()
+            if not stripped:
+                raise ValueError("Content cannot be empty")
+            return stripped
+        return v
+
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> "PostUpdate":
+        """Require at least one field to update."""
+        if self.content is None and self.scope is None:
+            raise ValueError("At least one of content or scope must be provided")
+        return self
+
+
 class PostResponse(BaseModel):
     """Response model for a post."""
 
@@ -162,10 +188,14 @@ def check_post_access(post: Post, user_id: UUID, db: Session) -> bool:
         return False
 
     if post.scope == "followers":
-        follow = db.query(Follow).filter(
-            Follow.follower_id == user_id,
-            Follow.followee_id == post.author_id,
-        ).first()
+        follow = (
+            db.query(Follow)
+            .filter(
+                Follow.follower_id == user_id,
+                Follow.followee_id == post.author_id,
+            )
+            .first()
+        )
         return follow is not None
 
     return False
@@ -346,10 +376,14 @@ async def get_post(
 
     user_id = parse_user_id(x_user_id)
 
-    post = db.query(Post).filter(
-        Post.id == post_id,
-        Post.deleted_at.is_(None),
-    ).first()
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_id,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
 
     if not post:
         raise HTTPException(
@@ -381,6 +415,219 @@ async def get_post(
         post_data = filter_fields(post_data, fields_list)
 
     return post_data
+
+
+@router.patch("/{post_id}", response_model=PostResponse)
+async def update_post(
+    post_id: str,
+    post_data: PostUpdate,
+    request: Request,
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
+    db: Session = Depends(get_db),
+) -> Post:
+    """Update an existing post owned by the requesting user."""
+    if not x_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": {
+                    "code": "MISSING_USER_ID",
+                    "message": "X-User-Id header is required",
+                }
+            },
+        )
+
+    try:
+        post_uuid = UUID(post_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "INVALID_POST_ID",
+                    "message": "post_id must be a valid UUID",
+                }
+            },
+        )
+
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_uuid,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
+
+    if not post:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "POST_NOT_FOUND",
+                    "message": "Post not found",
+                }
+            },
+        )
+
+    user_uuid = parse_user_id(x_user_id)
+    is_owner = (post.firebase_uid is not None and post.firebase_uid == x_user_id) or post.author_id == user_uuid
+    if not is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": {
+                    "code": "ACCESS_DENIED",
+                    "message": "Only the post author can edit this post",
+                }
+            },
+        )
+
+    if post_data.content is not None:
+        post.content = post_data.content
+    if post_data.scope is not None:
+        post.scope = post_data.scope
+    post.updated_at = utcnow()
+
+    try:
+        db.flush()
+
+        event_payload = {
+            "post_id": str(post.id),
+            "author_id": str(post.author_id),
+            "scope": post.scope,
+            "app_id": post.app_id,
+            "content_preview": post.content[:100] if len(post.content) > 100 else post.content,
+            "ts": post.updated_at.isoformat(),
+        }
+
+        create_outbox_event(
+            db=db,
+            stream_name="app.social.post.updated",
+            event_type="social.post.updated",
+            payload=event_payload,
+        )
+
+        db.commit()
+        db.refresh(post)
+        return post
+
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": {
+                    "code": "POST_UPDATE_FAILED",
+                    "message": "Failed to update post",
+                    "details": str(e),
+                }
+            },
+        )
+
+
+@router.delete("/{post_id}", status_code=status.HTTP_200_OK)
+async def delete_post(
+    post_id: str,
+    request: Request,
+    x_user_id: str | None = Header(None, alias="X-User-Id"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Soft-delete an existing post owned by the requesting user."""
+    if not x_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": {
+                    "code": "MISSING_USER_ID",
+                    "message": "X-User-Id header is required",
+                }
+            },
+        )
+
+    try:
+        post_uuid = UUID(post_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "INVALID_POST_ID",
+                    "message": "post_id must be a valid UUID",
+                }
+            },
+        )
+
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_uuid,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
+
+    if not post:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "POST_NOT_FOUND",
+                    "message": "Post not found",
+                }
+            },
+        )
+
+    user_uuid = parse_user_id(x_user_id)
+    is_owner = (post.firebase_uid is not None and post.firebase_uid == x_user_id) or post.author_id == user_uuid
+    if not is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": {
+                    "code": "ACCESS_DENIED",
+                    "message": "Only the post author can delete this post",
+                }
+            },
+        )
+
+    now = utcnow()
+    post.deleted_at = now
+    post.updated_at = now
+
+    try:
+        db.flush()
+
+        event_payload = {
+            "post_id": str(post.id),
+            "author_id": str(post.author_id),
+            "scope": post.scope,
+            "app_id": post.app_id,
+            "ts": now.isoformat(),
+        }
+
+        create_outbox_event(
+            db=db,
+            stream_name="app.social.post.deleted",
+            event_type="social.post.deleted",
+            payload=event_payload,
+        )
+
+        db.commit()
+        return {"deleted": True, "id": str(post.id)}
+
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "error": {
+                    "code": "POST_DELETE_FAILED",
+                    "message": "Failed to delete post",
+                    "details": str(e),
+                }
+            },
+        )
 
 
 @router.get("", response_model=FeedResponse)
@@ -452,11 +699,7 @@ async def get_feed(
         query_builder = query_builder.filter(Post.context_resource["id"].as_string() == context_id)
 
     if scope == "home":
-        following_ids = (
-            db.query(Follow.followee_id)
-            .filter(Follow.follower_id == user_id)
-            .subquery()
-        )
+        following_ids = db.query(Follow.followee_id).filter(Follow.follower_id == user_id).subquery()
         query_builder = query_builder.filter(
             or_(
                 Post.author_id == user_id,
@@ -598,10 +841,14 @@ async def create_comment(
 
     author_id = parse_user_id(x_user_id)
 
-    post = db.query(Post).filter(
-        Post.id == post_id,
-        Post.deleted_at.is_(None),
-    ).first()
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_id,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
 
     if not post:
         raise HTTPException(
@@ -626,11 +873,15 @@ async def create_comment(
         )
 
     if comment_data.reply_to:
-        parent_comment = db.query(Comment).filter(
-            Comment.id == comment_data.reply_to,
-            Comment.post_id == post_id,
-            Comment.deleted_at.is_(None),
-        ).first()
+        parent_comment = (
+            db.query(Comment)
+            .filter(
+                Comment.id == comment_data.reply_to,
+                Comment.post_id == post_id,
+                Comment.deleted_at.is_(None),
+            )
+            .first()
+        )
 
         if not parent_comment:
             raise HTTPException(
@@ -720,10 +971,14 @@ async def get_comments(
 
     user_id = parse_user_id(x_user_id)
 
-    post = db.query(Post).filter(
-        Post.id == post_id,
-        Post.deleted_at.is_(None),
-    ).first()
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_id,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
 
     if not post:
         raise HTTPException(
@@ -819,10 +1074,14 @@ async def toggle_reaction(
 
     user_id = parse_user_id(x_user_id)
 
-    post = db.query(Post).filter(
-        Post.id == post_id,
-        Post.deleted_at.is_(None),
-    ).first()
+    post = (
+        db.query(Post)
+        .filter(
+            Post.id == post_id,
+            Post.deleted_at.is_(None),
+        )
+        .first()
+    )
 
     if not post:
         raise HTTPException(
@@ -846,11 +1105,15 @@ async def toggle_reaction(
             },
         )
 
-    existing_reaction = db.query(Reaction).filter(
-        Reaction.post_id == post_id,
-        Reaction.user_id == user_id,
-        Reaction.type == reaction_data.type,
-    ).first()
+    existing_reaction = (
+        db.query(Reaction)
+        .filter(
+            Reaction.post_id == post_id,
+            Reaction.user_id == user_id,
+            Reaction.type == reaction_data.type,
+        )
+        .first()
+    )
 
     try:
         if existing_reaction:

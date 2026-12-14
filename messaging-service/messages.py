@@ -301,6 +301,7 @@ async def send_message(
 
     try:
         # Create message
+        now = datetime.utcnow()
         message = Message(
             id=uuid4(),
             channel_id=channel_uuid,
@@ -311,11 +312,12 @@ async def send_message(
             context_resource=request.context_resource,
             reply_to=UUID(request.reply_to) if request.reply_to else None,
             attachments=request.attachments,
-            created_at=datetime.utcnow(),
+            created_at=now,
             deleted_at=None,
         )
 
         db.add(message)
+        channel.updated_at = now
 
         # Create outbox event
         event_payload = {
@@ -337,6 +339,14 @@ async def send_message(
         # Commit transaction
         db.commit()
         db.refresh(message)
+
+        # Best-effort broadcast to connected WebSocket channel members
+        try:
+            from websocket_handler import broadcast_channel_message
+
+            await broadcast_channel_message(message)
+        except Exception as e:
+            logger.error("Failed to broadcast message over WebSocket: %s", e)
 
         return MessageResponse(
             id=str(message.id),

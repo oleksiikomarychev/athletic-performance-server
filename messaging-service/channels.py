@@ -9,10 +9,10 @@ from uuid import UUID, uuid4
 
 from database import get_db
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from models import Channel, ChannelMember
+from models import Channel, ChannelMember, Message, MessageAcknowledgment
 from outbox import create_outbox_event
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 from utils import firebase_uid_to_uuid
@@ -79,6 +79,8 @@ class ChannelResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     members: list[ChannelMemberResponse] | None = None
+    last_message: dict | None = None
+    unread_count: int = 0
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -150,6 +152,56 @@ def get_active_members_count(db: Session, channel_id: UUID) -> int:
         .filter(and_(ChannelMember.channel_id == channel_id, ChannelMember.left_at.is_(None)))
         .count()
     )
+
+
+def get_channel_inbox_metadata(
+    db: Session,
+    channel_id: UUID,
+    current_user_uuid: UUID,
+) -> tuple[dict | None, int]:
+    """Compute latest non-deleted message preview and caller's unread count for a channel."""
+    latest_msg = (
+        db.query(Message)
+        .filter(and_(Message.channel_id == channel_id, Message.deleted_at.is_(None)))
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .first()
+    )
+    last_message = (
+        {
+            "id": str(latest_msg.id),
+            "sender_id": str(latest_msg.sender_id),
+            "content": latest_msg.content,
+            "kind": latest_msg.kind,
+            "created_at": latest_msg.created_at.isoformat(),
+        }
+        if latest_msg is not None
+        else None
+    )
+
+    read_ack_exists = (
+        db.query(MessageAcknowledgment.message_id)
+        .filter(
+            and_(
+                MessageAcknowledgment.message_id == Message.id,
+                MessageAcknowledgment.user_id == current_user_uuid,
+                MessageAcknowledgment.status == "read",
+            )
+        )
+        .exists()
+    )
+    unread_count = (
+        db.query(Message.id)
+        .filter(
+            and_(
+                Message.channel_id == channel_id,
+                Message.deleted_at.is_(None),
+                Message.sender_id != current_user_uuid,
+                ~read_ack_exists,
+            )
+        )
+        .count()
+    )
+    return last_message, unread_count
 
 
 # API Endpoints
@@ -349,12 +401,14 @@ async def list_channels(
     Requirements: 7.1
     """
     try:
+        current_user_uuid = firebase_uid_to_uuid(user_id)
+
         # Build base query - only channels where user is a member
         query = db.query(Channel).join(
             ChannelMember,
             and_(
                 ChannelMember.channel_id == Channel.id,
-                ChannelMember.user_id == firebase_uid_to_uuid(user_id),
+                ChannelMember.user_id == current_user_uuid,
                 ChannelMember.left_at.is_(None),
             ),
         )
@@ -391,16 +445,26 @@ async def list_channels(
         if updated_since:
             query = query.filter(Channel.updated_at >= updated_since)
 
-        # Apply cursor pagination
+        # Apply cursor pagination compatible with activity ordering (updated_at DESC, id ASC)
         if cursor:
             try:
                 cursor_id = UUID(cursor)
-                query = query.filter(Channel.id > cursor_id)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid cursor format")
 
-        # Order by ID for consistent pagination
-        query = query.order_by(Channel.id)
+            cursor_row = db.query(Channel.updated_at, Channel.id).filter(Channel.id == cursor_id).first()
+            if cursor_row is not None:
+                query = query.filter(
+                    or_(
+                        Channel.updated_at < cursor_row.updated_at,
+                        and_(Channel.updated_at == cursor_row.updated_at, Channel.id > cursor_row.id),
+                    )
+                )
+            else:
+                query = query.filter(Channel.id > cursor_id)
+
+        # Order by recent activity DESC with deterministic ID ASC tie-breaker
+        query = query.order_by(Channel.updated_at.desc(), Channel.id.asc())
 
         # Fetch limit + 1 to check if there are more results
         channels = query.limit(limit + 1).all()
@@ -429,6 +493,8 @@ async def list_channels(
                     for m in members
                 ]
 
+            last_message, unread_count = get_channel_inbox_metadata(db, channel.id, current_user_uuid)
+
             channel_responses.append(
                 ChannelResponse(
                     id=str(channel.id),
@@ -440,6 +506,8 @@ async def list_channels(
                     created_at=channel.created_at,
                     updated_at=channel.updated_at,
                     members=members_data,
+                    last_message=last_message,
+                    unread_count=unread_count,
                 )
             )
 
@@ -494,6 +562,8 @@ async def get_channel(
             ChannelMemberResponse(user_id=str(m.user_id), joined_at=m.joined_at, left_at=m.left_at) for m in members
         ]
 
+    last_message, unread_count = get_channel_inbox_metadata(db, channel.id, firebase_uid_to_uuid(user_id))
+
     return ChannelResponse(
         id=str(channel.id),
         type=channel.type,
@@ -504,6 +574,8 @@ async def get_channel(
         created_at=channel.created_at,
         updated_at=channel.updated_at,
         members=members_data,
+        last_message=last_message,
+        unread_count=unread_count,
     )
 
 
