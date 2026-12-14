@@ -1,20 +1,23 @@
 """SQLAlchemy models for Social Service."""
-from uuid import UUID as PyUUID, uuid4
+
+from uuid import UUID as PyUUID
+from uuid import uuid4
 
 from database import Base
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.types import CHAR, TypeDecorator
 from utils import utcnow
@@ -116,9 +119,7 @@ class Comment(Base):
     reactions = relationship("Reaction", back_populates="comment", cascade="all, delete-orphan")
 
     # Indexes
-    __table_args__ = (
-        Index("idx_comments_post", "post_id", "created_at"),
-    )
+    __table_args__ = (Index("idx_comments_post", "post_id", "created_at"),)
 
     def __repr__(self) -> str:
         return f"<Comment(id={self.id}, post_id={self.post_id}, author_id={self.author_id})>"
@@ -193,9 +194,7 @@ class IdempotencyKey(Base):
     created_at = Column(DateTime, nullable=False, default=utcnow, index=True)
 
     # Indexes
-    __table_args__ = (
-        Index("idx_idempotency_created", "created_at"),
-    )
+    __table_args__ = (Index("idx_idempotency_created", "created_at"),)
 
     def __repr__(self) -> str:
         return f"<IdempotencyKey(key={self.key}, user_id={self.user_id}, endpoint={self.endpoint})>"
@@ -215,9 +214,7 @@ class OutboxEvent(Base):
     retry_count = Column(Integer, default=0, nullable=False)
 
     # Indexes
-    __table_args__ = (
-        Index("idx_outbox_unpublished", "created_at", postgresql_where="published_at IS NULL"),
-    )
+    __table_args__ = (Index("idx_outbox_unpublished", "created_at", postgresql_where="published_at IS NULL"),)
 
     def __repr__(self) -> str:
         status = "published" if self.published_at else "pending"
@@ -230,6 +227,7 @@ class WebhookSubscription(Base):
     __tablename__ = "webhook_subscriptions"
 
     id = Column(GUID(), primary_key=True, default=uuid4)
+    owner_id = Column(String(255), nullable=True)
     service = Column(String(50), nullable=False)  # "social" or "messaging"
     target_url = Column(String(2048), nullable=False)
     secret = Column(String(255), nullable=False)  # For HMAC signing
@@ -243,7 +241,16 @@ class WebhookSubscription(Base):
     # Indexes
     __table_args__ = (
         Index("idx_webhook_subscriptions_active", "active", "service"),
+        Index("idx_webhook_subscriptions_owner_id", "owner_id"),
     )
 
+    @property
+    def has_secret(self) -> bool:
+        """Whether this subscription has an HMAC signing secret configured."""
+        return bool(self.secret)
+
     def __repr__(self) -> str:
-        return f"<WebhookSubscription(id={self.id}, service={self.service}, target_url={self.target_url}, active={self.active})>"
+        return (
+            f"<WebhookSubscription(id={self.id}, owner_id={self.owner_id}, service={self.service}, "
+            f"target_url={self.target_url}, active={self.active})>"
+        )

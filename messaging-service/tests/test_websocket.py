@@ -37,12 +37,16 @@ def _isolate_ws_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(websocket_handler, "update_user_presence_ttl", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(settings, "ws_allow_unverified_user_id", False)
     monkeypatch.setattr(settings, "internal_gateway_secret", None)
+    monkeypatch.setattr(settings, "firebase_project_id", "workout-prod-project")
+    monkeypatch.delenv("FIREBASE_PROJECT_ID", raising=False)
 
 
 def test_ws_rejects_unverified_user_id_by_default(client: TestClient) -> None:
-    with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/messaging/ws?user_id=firebase_uid_1"):
-            pass
+    with (
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        client.websocket_connect("/messaging/ws?user_id=firebase_uid_1"),
+    ):
+        pass
 
     assert exc_info.value.code == 4401
     assert websocket_handler.manager.user_connections == {}
@@ -57,9 +61,8 @@ def test_ws_rejects_invalid_token_with_4401(
 
     monkeypatch.setattr(websocket_handler, "_verify_firebase_token", _reject_token)
 
-    with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/messaging/ws?token=bad-jwt-token"):
-            pass
+    with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect("/messaging/ws?token=bad-jwt-token"):
+        pass
 
     assert exc_info.value.code == 4401
     assert websocket_handler.manager.user_connections == {}
@@ -265,3 +268,110 @@ def test_rest_post_message_commits_and_broadcasts_to_ws_members(
     assert ws_frame["content"] == "Sent via REST fallback"
     assert ws_frame["kind"] == "text"
     assert ws_frame["created_at"] == ws_frame["timestamp"]
+
+
+def test_ws_firebase_fail_closed_when_project_id_missing(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty FIREBASE_PROJECT_ID must fail closed with 4401 without calling verify_firebase_token."""
+    monkeypatch.setattr(settings, "firebase_project_id", None)
+    monkeypatch.delenv("FIREBASE_PROJECT_ID", raising=False)
+
+    called = False
+
+    def _should_not_be_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return {"uid": "should-not-pass"}
+
+    monkeypatch.setattr(websocket_handler, "_firebase_request", object())
+    monkeypatch.setattr(
+        websocket_handler,
+        "google_id_token",
+        type("_Stub", (), {"verify_firebase_token": staticmethod(_should_not_be_called)})(),
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect("/messaging/ws?token=any-jwt"):
+        pass
+
+    assert exc_info.value.code == 4401
+    assert called is False
+    assert websocket_handler.manager.user_connections == {}
+
+
+def test_ws_firebase_rejects_foreign_project_token_with_4401(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid Firebase token from a different project must be rejected with 4401."""
+    monkeypatch.setattr(settings, "firebase_project_id", "my-workout-project")
+    captured_audiences: list[str | None] = []
+
+    def _foreign_verify(token: str, request, audience: str | None = None):
+        captured_audiences.append(audience)
+        # Simulate token belonging to a foreign project even if library returned claims
+        return {
+            "uid": "foreign-user",
+            "aud": "other-firebase-project",
+            "iss": "https://securetoken.google.com/other-firebase-project",
+        }
+
+    monkeypatch.setattr(websocket_handler, "_firebase_request", object())
+    monkeypatch.setattr(
+        websocket_handler,
+        "google_id_token",
+        type("_Stub", (), {"verify_firebase_token": staticmethod(_foreign_verify)})(),
+    )
+
+    with (
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        client.websocket_connect("/messaging/ws?token=foreign-project-jwt"),
+    ):
+        pass
+
+    assert exc_info.value.code == 4401
+    assert captured_audiences == ["my-workout-project"]
+    assert websocket_handler.manager.user_connections == {}
+
+
+def test_ws_firebase_accepts_valid_project_token_with_audience(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid Firebase token with matching aud/iss connects and normalizes UID."""
+    athlete_uid = "firebase_athlete_verified"
+    ch_id = _create_channel_with_members(db_session, [athlete_uid, "firebase_coach_verified"])
+    expected_uuid_str = str(firebase_uid_to_uuid(athlete_uid))
+
+    monkeypatch.setattr(settings, "firebase_project_id", "my-workout-project")
+    captured_audiences: list[str | None] = []
+
+    def _valid_verify(token: str, request, audience: str | None = None):
+        captured_audiences.append(audience)
+        assert token == "valid-project-jwt"
+        assert audience == "my-workout-project"
+        return {
+            "uid": athlete_uid,
+            "aud": "my-workout-project",
+            "iss": "https://securetoken.google.com/my-workout-project",
+        }
+
+    monkeypatch.setattr(websocket_handler, "_firebase_request", object())
+    monkeypatch.setattr(
+        websocket_handler,
+        "google_id_token",
+        type("_Stub", (), {"verify_firebase_token": staticmethod(_valid_verify)})(),
+    )
+
+    with client.websocket_connect("/messaging/ws?token=valid-project-jwt") as ws:
+        ws.send_json({"type": "join_channel", "channel_id": str(ch_id)})
+        ack = ws.receive_json()
+
+    assert captured_audiences == ["my-workout-project"]
+    assert ack == {
+        "type": "joined",
+        "channel_id": str(ch_id),
+        "user_id": expected_uuid_str,
+    }

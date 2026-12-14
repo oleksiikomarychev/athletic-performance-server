@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import math
 import os
 import re
@@ -10,12 +11,13 @@ from typing import Any
 
 import httpx
 import structlog
-from backend_common.http_client import ServiceClient
 from fastapi import HTTPException
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+
+from backend_common.http_client import ServiceClient
 
 from .. import workout_calculation
 from ..models.calendar import (
@@ -337,7 +339,10 @@ class AppliedCalendarPlanService:
                     .selectinload(PlanWorkout.exercises)
                     .selectinload(PlanExercise.sets)
                 )
-                .where(CalendarPlan.id == plan_id)
+                .where(
+                    CalendarPlan.id == plan_id,
+                    or_(CalendarPlan.user_id == user_id, CalendarPlan.is_public.is_(True)),
+                )
             )
             result = await self.db.execute(stmt)
             base_plan = result.scalars().first()
@@ -642,7 +647,6 @@ class AppliedCalendarPlanService:
                                             error=str(e),
                                             exc_info=True,
                                         )
-                                        pass
 
                                     weight = None
 
@@ -786,7 +790,7 @@ class AppliedCalendarPlanService:
 
             total_workouts = len(workouts_to_generate)
             if progress is not None:
-                try:
+                with contextlib.suppress(Exception):
                     progress(
                         {
                             "stage": "schedule_built",
@@ -794,8 +798,6 @@ class AppliedCalendarPlanService:
                             "workouts_done": 0,
                         }
                     )
-                except Exception:
-                    pass
 
             if compute.generate_workouts:
                 from ..models.calendar import AppliedPlanWorkout
@@ -815,7 +817,7 @@ class AppliedCalendarPlanService:
                     chunk = workouts_to_generate[start : start + chunk_size]
 
                     if progress is not None:
-                        try:
+                        with contextlib.suppress(Exception):
                             progress(
                                 {
                                     "stage": "generating_workouts",
@@ -824,8 +826,6 @@ class AppliedCalendarPlanService:
                                     "workouts_remaining": max(total_workouts - done, 0),
                                 }
                             )
-                        except Exception:
-                            pass
 
                     logger.info(
                         "apply_plan_before_rpc_call",
@@ -853,7 +853,7 @@ class AppliedCalendarPlanService:
                         done = min(len(generated_ids), total_workouts)
 
                     if progress is not None:
-                        try:
+                        with contextlib.suppress(Exception):
                             progress(
                                 {
                                     "stage": "workouts_generated",
@@ -862,8 +862,6 @@ class AppliedCalendarPlanService:
                                     "workouts_remaining": max(total_workouts - done, 0),
                                 }
                             )
-                        except Exception:
-                            pass
 
             try:
                 applied_plan.planned_sessions_total = len(workouts_to_generate)
@@ -1372,10 +1370,7 @@ class AppliedCalendarPlanService:
                                     total += w_count
                                     cum.append(total)
                             if cum:
-                                if m_idx < len(cum):
-                                    anchor_index = cum[m_idx] - 1
-                                else:
-                                    anchor_index = -1
+                                anchor_index = cum[m_idx] - 1 if m_idx < len(cum) else -1
                         except Exception:
                             anchor_index = -1
             ordered = sorted(plan.workouts or [], key=lambda w: w.order_index)
@@ -1768,7 +1763,7 @@ class AppliedCalendarPlanService:
     def _build_workouts_from_template_response(self, tpl_resp) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         try:
-            for mc in sorted((tpl_resp.microcycles or []), key=lambda m: (m.order_index or 0)):
+            for mc in sorted((tpl_resp.microcycles or []), key=lambda m: m.order_index or 0):
                 schedule = mc.schedule or {}
                 items = list(schedule.items())
 
@@ -1820,7 +1815,7 @@ class AppliedCalendarPlanService:
                         if day_idx is not None:
                             w_name = f"{tpl_resp.name}: Day {day_idx}"
                         else:
-                            w_name = f"{tpl_resp.name}: {str(day_key)}"
+                            w_name = f"{tpl_resp.name}: {day_key!s}"
                         out.append(
                             {
                                 "name": w_name,
@@ -1950,13 +1945,17 @@ class AppliedCalendarPlanService:
     async def _build_workouts_from_existing_mesocycle(self, mesocycle_id: int) -> list[dict[str, Any]]:
         stmt = (
             select(Mesocycle)
+            .join(Mesocycle.calendar_plan)
             .options(
                 selectinload(Mesocycle.microcycles)
                 .selectinload(Microcycle.plan_workouts)
                 .selectinload(PlanWorkout.exercises)
                 .selectinload(PlanExercise.sets)
             )
-            .where(Mesocycle.id == mesocycle_id)
+            .where(
+                Mesocycle.id == mesocycle_id,
+                or_(CalendarPlan.user_id == self.user_id, CalendarPlan.is_public.is_(True)),
+            )
         )
         res = await self.db.execute(stmt)
         src = res.scalars().first()

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 
 import rpe_pb2 as rpe_pb2
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
 from gateway_app import main as gateway_main  # type: ignore
@@ -11,6 +11,7 @@ from gateway_app.grpc_clients import (
     create_user_context,
     grpc_client_manager,
 )
+from gateway_app.security import get_authenticated_uid, validate_proxy_path
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +35,10 @@ class RPEComputeResponse(BaseModel):
     weight: float | None = None
 
 
-def get_current_user_id(x_user_id: str | None = Header(default=None, alias="X-User-Id")) -> str:
-    if not x_user_id:
-        raise HTTPException(status_code=401, detail="X-User-Id header required")
-    return x_user_id
-
-
 @rpe_router.post("/compute", response_model=RPEComputeResponse)
 async def compute_rpe(
     payload: RPEComputeRequest,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(get_authenticated_uid),
 ) -> RPEComputeResponse:
     """Compute RPE-based weight calculation using gRPC."""
     stub = await grpc_client_manager.get_rpe_stub()
@@ -67,14 +62,11 @@ async def compute_rpe(
 
 
 @rpe_router.get("/table")
-async def get_rpe_table(request: Request) -> dict:
+async def get_rpe_table(
+    request: Request,
+    _user_id: str = Depends(get_authenticated_uid),
+) -> Response:
     """Get RPE table - still uses HTTP proxy for now."""
-    # Check authentication from middleware first
-    user = getattr(request.state, "user", None)
-    if not user or not user.get("uid"):
-        return JSONResponse(status_code=401, content={"detail": "Not authenticated"})
-
-    # This endpoint doesn't have a gRPC equivalent yet, keep HTTP proxy
     target_url = f"{gateway_main.RPE_SERVICE_URL}/rpe/table"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
@@ -83,6 +75,7 @@ async def get_rpe_table(request: Request) -> dict:
 @rpe_router.api_route("{path:path}", methods=["GET", "POST"])
 async def proxy_rpe_fallback(request: Request, path: str = "") -> Response:
     """Fallback HTTP proxy for unimplemented gRPC endpoints."""
-    target_url = f"{gateway_main.RPE_SERVICE_URL}/rpe{path}"
+    target_path = validate_proxy_path(path, "/rpe")
+    target_url = f"{gateway_main.RPE_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)

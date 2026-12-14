@@ -106,6 +106,7 @@ def _coach_profile(enabled: bool = True, amount_minor: int = 5000, connect_id: s
         "coaching": {
             "enabled": enabled,
             "rate_plan": {"amount_minor": amount_minor},
+            "billing_ready": bool(connect_id),
             "stripe_connect_account_id": connect_id,
         },
     }
@@ -122,6 +123,9 @@ class _FakeAdapter:
             currency=currency,
             amount_minor=amount_minor,
         )
+
+    def cancel_subscription(self, *, external_subscription_id: str) -> None:
+        return None
 
     def parse_webhook(self, *, payload, signature):
         return None
@@ -285,6 +289,20 @@ async def test_relationships_state_machine_and_cardinality(db_session: AsyncSess
                 json={"coach_id": "coach-1"},
             )
             assert resp.status_code == 409
+
+        # Coach with enabled coaching but billing_ready=False (no payout account) -> 409
+        with patch.object(
+            relationships_service,
+            "_fetch_coach_profile",
+            new=AsyncMock(return_value=_coach_profile(enabled=True, connect_id=None)),
+        ):
+            resp = await client.post(
+                "/crm/relationships/",
+                headers={"X-User-Id": "ath-1"},
+                json={"coach_id": "coach-1"},
+            )
+            assert resp.status_code == 409
+            assert "payout" in resp.json()["detail"].lower()
 
         # accounts-service down -> 502 and no link created
         with patch.object(
@@ -886,3 +904,114 @@ async def test_reviews_paid_period_editable_and_durable_rating_sync(db_session: 
         )
         assert len(all_reviews) == 1
         assert pushed[-1] == {"coach_id": "coach-rev", "avg": 5.0, "count": 1}
+
+
+@pytest.mark.asyncio
+async def test_ending_active_link_cancels_provider_subscription_and_preserves_review_eligibility(
+    db_session: AsyncSession,
+):
+    import stripe
+    from crm_service.services import reviews_service
+
+    transport = httpx.ASGITransport(app=crm_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://crm.test") as client:
+        with patch.object(
+            relationships_service, "_fetch_coach_profile", new=AsyncMock(return_value=_coach_profile(enabled=True))
+        ):
+            r_req = await client.post(
+                "/crm/relationships/",
+                headers={"X-User-Id": "ath-end"},
+                json={"coach_id": "coach-end"},
+            )
+            assert r_req.status_code == 200
+            link_id = r_req.json()["id"]
+
+        assert (
+            await client.patch(
+                f"/crm/relationships/{link_id}/status",
+                headers={"X-User-Id": "coach-end"},
+                json={"status": "accepted"},
+            )
+        ).status_code == 200
+
+        t0 = datetime.now(UTC)
+        with patch.object(entitlement_service, "ensure_messaging_channel_for_link", new=AsyncMock()):
+            res_pay = await process_billing_event(
+                db_session,
+                BillingDomainEvent(
+                    provider="stripe",
+                    external_event_id="evt_end_1",
+                    event_type=BillingDomainEventType.payment_succeeded,
+                    occurred_at=t0,
+                    link_id=link_id,
+                    coach_id="coach-end",
+                    athlete_id="ath-end",
+                    external_subscription_id="sub_cancel_1",
+                    amount_minor=5000,
+                    currency="USD",
+                    period_start=t0,
+                    period_end=t0 + timedelta(days=30),
+                ),
+            )
+            assert res_pay.status == "processed"
+
+        # 1. Provider error while ending active link -> 502 and link/entitlement remain active
+        with (
+            patch.object(billing_service, "_STRIPE_SECRET_KEY", "sk_test_cancel"),
+            patch.object(
+                billing_service.stripe.Subscription,
+                "cancel",
+                side_effect=stripe.StripeError("stripe temporary outage"),
+            ),
+        ):
+            r_fail = await client.patch(
+                f"/crm/relationships/{link_id}/status",
+                headers={"X-User-Id": "ath-end"},
+                json={"status": "ended", "ended_reason": "athlete_stopped"},
+            )
+            assert r_fail.status_code == 502
+
+        link_mid = await db_session.get(CoachAthleteLink, link_id)
+        ent_mid = (
+            await db_session.execute(select(CoachingEntitlement).where(CoachingEntitlement.link_id == link_id))
+        ).scalar_one()
+        assert link_mid is not None and link_mid.status == "active"
+        assert ent_mid.status == "active"
+
+        # 2. Provider succeeds -> subscription canceled, link ended, entitlement expired, review still allowed
+        canceled_subs: list[str] = []
+
+        def _fake_cancel(sub_id: str, **kwargs):
+            canceled_subs.append(sub_id)
+            return {"id": sub_id, "status": "canceled"}
+
+        with (
+            patch.object(billing_service, "_STRIPE_SECRET_KEY", "sk_test_cancel"),
+            patch.object(billing_service.stripe.Subscription, "cancel", side_effect=_fake_cancel),
+        ):
+            r_end = await client.patch(
+                f"/crm/relationships/{link_id}/status",
+                headers={"X-User-Id": "ath-end"},
+                json={"status": "ended", "ended_reason": "athlete_stopped"},
+            )
+            assert r_end.status_code == 200
+            assert r_end.json()["status"] == "ended"
+            assert r_end.json()["ended_reason"] == "athlete_stopped"
+
+        assert canceled_subs == ["sub_cancel_1"]
+        await db_session.refresh(ent_mid)
+        assert ent_mid.status == "expired"
+        assert ent_mid.cancel_at_period_end is True
+
+        r_sub = await client.get(f"/crm/billing/links/{link_id}/subscription", headers={"X-User-Id": "ath-end"})
+        assert r_sub.status_code == 200
+        assert r_sub.json()["active"] is False
+        assert r_sub.json()["status"] == "expired"
+
+        with patch.object(reviews_service, "_push_rating_to_accounts", new=AsyncMock()):
+            r_rev = await client.post(
+                f"/crm/reviews/links/{link_id}/reviews",
+                headers={"X-User-Id": "ath-end"},
+                json={"rating": 5, "comment": "Review after ending"},
+            )
+            assert r_rev.status_code == 200

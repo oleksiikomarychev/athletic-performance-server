@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -147,7 +148,7 @@ def build_structure_summary(workouts: list[dict[str, Any]]) -> str:
             }
         hierarchy[m_id]["microcycles"][mc_id]["workouts"].append(w)
 
-    for m_id, meso in hierarchy.items():
+    for _m_id, meso in hierarchy.items():
         meso_total_sets = 0
         meso_total_volume = 0
         meso_intensities = []
@@ -155,7 +156,7 @@ def build_structure_summary(workouts: list[dict[str, Any]]) -> str:
 
         micro_infos = []
 
-        for mc_id, micro in meso["microcycles"].items():
+        for _mc_id, micro in meso["microcycles"].items():
             micro_total_sets = 0
             micro_total_volume = 0
             micro_intensities = []
@@ -372,44 +373,97 @@ async def generate_plan_analysis(
     return result
 
 
-def create_plan_analysis_tool(user_id: str) -> ToolSpec:
+class CoachAccessDeniedError(PermissionError):
+    """Raised when coach-athlete access cannot be verified via crm-service."""
+
+
+async def verify_coach_athlete_access(coach_id: str, athlete_id: str) -> None:
+    """Verify active entitled coach-athlete link via crm-service (fail-closed)."""
+    safe_athlete_id = quote(athlete_id, safe="")
+    url = f"{settings.crm_service_url.rstrip('/')}/crm/coach/athletes/{safe_athlete_id}/active-plan"
+    headers = {"X-User-Id": coach_id}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "coach_access_verification_unavailable",
+            coach_id=coach_id,
+            athlete_id=athlete_id,
+            error=str(exc),
+        )
+        raise CoachAccessDeniedError("Access denied: unable to verify coach-athlete relationship right now.") from exc
+
+    if resp.status_code != 200:
+        logger.warning(
+            "coach_access_verification_denied",
+            coach_id=coach_id,
+            athlete_id=athlete_id,
+            status_code=resp.status_code,
+        )
+        raise CoachAccessDeniedError("Access denied: active paid coach-athlete relationship is required.")
+
+
+def create_plan_analysis_tool(user_id: str, *, allow_athlete_override: bool = False) -> ToolSpec:
+    properties: dict[str, Any] = {
+        "applied_plan_id": {
+            "type": "integer",
+            "description": "ID of the applied plan to analyze (active plan)",
+        },
+        "calendar_plan_id": {
+            "type": "integer",
+            "description": "ID of the calendar plan to analyze (template)",
+        },
+        "focus": {
+            "type": "string",
+            "description": "Optional specific area to focus on (e.g., 'structure', 'volume', 'legs')",
+        },
+    }
+    if allow_athlete_override:
+        properties["athlete_id"] = {
+            "type": "string",
+            "description": (
+                "Optional athlete ID whose plan is being analyzed. "
+                "Use this when a coach analyzes an athlete's plan; access is verified "
+                "against crm-service before reading athlete data."
+            ),
+        }
+
     parameters_schema = {
         "type": "object",
-        "properties": {
-            "applied_plan_id": {
-                "type": "integer",
-                "description": "ID of the applied plan to analyze (active plan)",
-            },
-            "calendar_plan_id": {
-                "type": "integer",
-                "description": "ID of the calendar plan to analyze (template)",
-            },
-            "focus": {
-                "type": "string",
-                "description": "Optional specific area to focus on (e.g., 'structure', 'volume', 'legs')",
-            },
-            "athlete_id": {
-                "type": "string",
-                "description": (
-                    "Optional athlete ID whose plan is being analyzed. "
-                    "Use this when a coach analyzes an athlete's plan so that backend "
-                    "requests are executed in the context of that athlete, not the coach."
-                ),
-            },
-        },
+        "properties": properties,
     }
 
     async def handler(args: dict[str, Any]) -> dict[str, Any]:
         applied_plan_id = args.get("applied_plan_id")
         calendar_plan_id = args.get("calendar_plan_id")
-        athlete_id = args.get("athlete_id")
+        raw_athlete_id = args.get("athlete_id")
+        requested_athlete_id = str(raw_athlete_id).strip() if raw_athlete_id is not None else ""
 
         if not applied_plan_id and not calendar_plan_id:
             return {"error": "Please provide either applied_plan_id or calendar_plan_id"}
 
         focus = args.get("focus", "")
 
-        effective_user_id = str(athlete_id) if athlete_id else user_id
+        effective_user_id = user_id
+        analyzed_athlete_id: str | None = None
+
+        if requested_athlete_id and requested_athlete_id != user_id:
+            if not allow_athlete_override:
+                logger.warning(
+                    "plan_analysis_athlete_override_rejected",
+                    user_id=user_id,
+                    requested_athlete_id=requested_athlete_id,
+                )
+                return {"error": "Access denied: cannot analyze another user's plan from this screen."}
+
+            try:
+                await verify_coach_athlete_access(coach_id=user_id, athlete_id=requested_athlete_id)
+            except CoachAccessDeniedError as exc:
+                return {"error": str(exc)}
+
+            effective_user_id = requested_athlete_id
+            analyzed_athlete_id = requested_athlete_id
 
         try:
             analysis = await generate_plan_analysis(
@@ -419,12 +473,12 @@ def create_plan_analysis_tool(user_id: str) -> ToolSpec:
                 user_focus=focus,
             )
 
-            if athlete_id:
+            if analyzed_athlete_id:
                 analysis = dict(analysis)
-                analysis["analyzed_athlete_id"] = athlete_id
+                analysis["analyzed_athlete_id"] = analyzed_athlete_id
             return analysis
         except Exception as e:
-            return {"error": f"Analysis failed: {str(e)}"}
+            return {"error": f"Analysis failed: {e!s}"}
 
     return ToolSpec(
         name="analyze_plan_progress",

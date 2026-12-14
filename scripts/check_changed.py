@@ -58,6 +58,28 @@ COMMANDS = {
         "sys.exit(subprocess.call([py, '-m', 'pytest', "
         "'tg_bot/tests/test_api_integration.py', '-q', '--tb=short'], env=env))",
     ],
+    "gateway-perimeter": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='gateway/proto_gen:gateway'); "
+        "sys.exit(subprocess.call(['uv', 'run', '--package', 'api-gateway', '--no-sync', 'pytest', "
+        "'gateway/tests/test_perimeter_security.py', '-q', '--tb=short'], env=env))",
+    ],
+    "social-webhooks": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='social-service'); "
+        "py = '.venv/bin/python' if os.path.exists('.venv/bin/python') else sys.executable; "
+        "sys.exit(subprocess.call([py, '-m', 'pytest', 'social-service/test_webhooks.py', '-q', '--tb=short'], env=env))",
+    ],
+    "webhook-dispatcher": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='webhook-dispatcher'); "
+        "py = '.venv/bin/python' if os.path.exists('.venv/bin/python') else sys.executable; "
+        "sys.exit(subprocess.call([py, '-m', 'pytest', "
+        "'webhook-dispatcher/tests/test_webhook_dispatcher.py', '-q', '--tb=short'], env=env))",
+    ],
 }
 RUNTIME_ROOTS = (
     "services/",
@@ -143,9 +165,11 @@ def select_checks(paths):
             selected.add("compose-observability")
             if p == "docker-compose.yml":
                 selected.add("nginx-edge")
-        elif p == "scripts/test_nginx_edge.py" or p.startswith("nginx/"):
-            selected.add("nginx-edge")
-        elif any(f"/specs/{cap}/" in p for cap in ("edge-reverse-proxy", "edge-media-delivery")):
+        elif (
+            p == "scripts/test_nginx_edge.py"
+            or p.startswith("nginx/")
+            or any(f"/specs/{cap}/" in p for cap in ("edge-reverse-proxy", "edge-media-delivery"))
+        ):
             selected.add("nginx-edge")
         elif any(
             f"/specs/{cap}/" in p
@@ -174,6 +198,26 @@ def select_checks(paths):
             selected.add("coaching-contracts")
         elif p in {"social-service/posts.py", "social-service/test_post_mutations.py"}:
             selected.add("social")
+        elif p in {
+            "social-service/webhooks.py",
+            "social-service/models.py",
+            "social-service/ssrf_validator.py",
+            "social-service/test_webhooks.py",
+            "social-service/alembic/versions/005_add_webhook_owner_id.py",
+        }:
+            selected.add("social-webhooks")
+        elif p.startswith("webhook-dispatcher/"):
+            selected.add("webhook-dispatcher")
+        elif p in {
+            "gateway/gateway_app/security.py",
+            "gateway/tests/test_perimeter_security.py",
+            "gateway/gateway_app/routes/account.py",
+            "gateway/gateway_app/routes/exercises.py",
+            "gateway/gateway_app/routes/sessions.py",
+            "gateway/gateway_app/routes/social.py",
+            "gateway/gateway_app/routes/user_max.py",
+        }:
+            selected.add("gateway-perimeter")
         elif p.startswith("tg_bot/"):
             selected.add("tg-bot")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):
@@ -182,13 +226,16 @@ def select_checks(paths):
             selected.add("exercises")
         elif p.startswith("services/rpe-service/") or p == "gateway/gateway_app/routes/rpe.py":
             selected.add("rpe")
-        elif p in {
-            "gateway/gateway_app/routes/analytics.py",
-            "tests/integration/test_public_training_visibility.py",
-            "services/plans-service/tests/test_coach_eligibility.py",
-        } or any(f"/specs/{cap}/" in p for cap in ("public-training-visibility", "coach-marketplace-discovery")):
-            selected.add("accounts")
-        elif p.startswith("services/accounts-service/"):
+        elif (
+            p
+            in {
+                "gateway/gateway_app/routes/analytics.py",
+                "tests/integration/test_public_training_visibility.py",
+                "services/plans-service/tests/test_coach_eligibility.py",
+            }
+            or any(f"/specs/{cap}/" in p for cap in ("public-training-visibility", "coach-marketplace-discovery"))
+            or p.startswith("services/accounts-service/")
+        ):
             selected.add("accounts")
         elif p in {
             "services/user-max-service/Dockerfile",

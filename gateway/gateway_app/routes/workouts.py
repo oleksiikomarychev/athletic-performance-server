@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import common_pb2 as common_pb2
 import httpx
 import workouts_pb2 as workouts_pb2
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from gateway_app import main as gateway_main  # type: ignore
@@ -17,17 +17,12 @@ from gateway_app.grpc_clients import (
     grpc_client_manager,
 )
 from gateway_app.http_client import ServiceClient
+from gateway_app.security import get_authenticated_uid, validate_path_segment, validate_proxy_path
 
 workouts_router = APIRouter(prefix="/api/v1/workouts")
 workout_metrics_router = APIRouter(prefix="/api/v1")
 
 _DAY_LABEL_RE = re.compile(r":\s*(Day\s*\d+)", re.IGNORECASE)
-
-
-def get_current_user_id(x_user_id: str | None = Header(default=None, alias="X-User-Id")) -> str:
-    if not x_user_id:
-        raise HTTPException(status_code=401, detail="X-User-Id header required")
-    return x_user_id
 
 
 def _parse_include_expand(request: Request) -> set[str]:
@@ -74,7 +69,7 @@ async def _derive_exercise_instances_from_plan(
         return []
 
     plan_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/applied-plans/{applied_plan_id}"
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         plan = await client.get_json(
             plan_url,
             headers=headers,
@@ -153,7 +148,7 @@ async def _get_actual_workout_sets(workout_id: int, headers: dict) -> dict[str, 
     try:
         # Make request to workouts-service to get raw workout data with actual sets
         workout_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/{workout_id}"
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(workout_url, headers=headers)
             if response.status_code != 200:
                 gateway_main.logger.error(
@@ -305,7 +300,7 @@ async def _assemble_workout_for_client(
         if ids:
             q = ",".join(str(i) for i in sorted(set(ids)))
             defs_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/"
-            async with ServiceClient() as client:
+            async with ServiceClient(follow_redirects=False) as client:
                 defs_list = await client.get_json(
                     defs_url,
                     headers=headers,
@@ -337,10 +332,10 @@ async def import_hevy_csv(file: UploadFile, request: Request):
         )
     }
     # Do not forward multipart content-type to downstream JSON APIs.
-    headers.pop("content-type", None)
+    headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
 
     timeout = httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=60.0)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         resp = await client.post(target_url, headers=headers, files=files)
         try:
             payload = resp.json()
@@ -351,8 +346,10 @@ async def import_hevy_csv(file: UploadFile, request: Request):
 
 @workouts_router.get("/import/hevy/tasks/{task_id}")
 async def import_hevy_task_status(task_id: str, request: Request) -> Response:
+    safe_task_id = validate_path_segment(task_id)
+    target_path = validate_proxy_path(f"import/hevy/tasks/{safe_task_id}", "/workouts")
     headers = gateway_main._forward_headers(request)
-    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/import/hevy/tasks/{task_id}"
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}{target_path}"
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
@@ -421,7 +418,7 @@ async def list_workouts(
         params["type"] = type
 
     try:
-        async with ServiceClient(timeout=20.0) as client:
+        async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
             workouts_list = await client.get_json(
                 f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/",
                 headers=headers,
@@ -495,7 +492,7 @@ async def proxy_workout_history_analytics(request: Request) -> Response:
 @workouts_router.get("/{workout_id}/grpc")
 async def get_workout_grpc(
     workout_id: int,
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(get_authenticated_uid),
 ):
     """Get workout by ID using gRPC."""
     try:
@@ -557,7 +554,7 @@ async def get_workout_grpc(
     except HTTPException:
         raise
     except Exception as e:
-        gateway_main.logger.error(f"Workout gRPC call failed: {str(e)}")
+        gateway_main.logger.error(f"Workout gRPC call failed: {e!s}")
         raise HTTPException(status_code=500, detail="Failed to fetch workout via gRPC")
 
 
@@ -582,7 +579,7 @@ async def get_workout(workout_id: int, request: Request):
     if not user or not user.get("uid"):
         raise HTTPException(401, "Not authenticated")
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             response = await client.get(
                 f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/{workout_id}",
                 headers=gateway_main._forward_headers(request),
@@ -772,8 +769,10 @@ async def shift_plan_schedule_async(request: Request) -> Response:
 
 @workouts_router.get("/schedule/tasks/{task_id}")
 async def get_task_status(task_id: str, request: Request) -> Response:
+    safe_task_id = validate_path_segment(task_id)
+    target_path = validate_proxy_path(f"schedule/tasks/{safe_task_id}", "/workouts")
     headers = gateway_main._forward_headers(request)
-    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/schedule/tasks/{task_id}"
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}{target_path}"
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
@@ -932,7 +931,7 @@ async def start_workout(workout_id: int, request: Request):
     headers = gateway_main._forward_headers(request)
     session_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/sessions/{workout_id}/start"
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             session_response = await client.post(session_url, headers=headers, timeout=10.0)
             if session_response.status_code != 201:
                 gateway_main.logger.warning(
@@ -1086,7 +1085,7 @@ async def finish_workout(workout_id: int, request: Request):
     headers = gateway_main._forward_headers(request)
     active_session_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/sessions/{workout_id}/active"
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             # Get active session
             active_session_response = await client.get(active_session_url, headers=headers, timeout=10.0)
             if active_session_response.status_code == 200:
@@ -1217,7 +1216,8 @@ async def get_active_workout_session(workout_id: int, request: Request) -> Respo
 
 @workouts_router.api_route("{path:path}", methods=["POST", "PUT", "DELETE"])
 async def proxy_workouts(request: Request, path: str = "") -> Response:
-    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts{path}"
+    target_path = validate_proxy_path(path, "/workouts")
+    target_url = f"{gateway_main.WORKOUTS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
@@ -1267,7 +1267,7 @@ async def get_workout_metrics(
     if not mx or not my or mx not in allowed or my not in allowed:
         return JSONResponse(
             status_code=400,
-            content={"detail": f"metric_x and metric_y must be in {sorted(list(allowed))}"},
+            content={"detail": f"metric_x and metric_y must be in {sorted(allowed)}"},
         )
 
     def _parse_dt(s: str | None) -> datetime | None:
@@ -1285,7 +1285,7 @@ async def get_workout_metrics(
     if isinstance(plan_id, int):
         list_params["applied_plan_id"] = plan_id
 
-    async with ServiceClient(timeout=20.0) as client:
+    async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
         workouts_summary = await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/",
             headers=headers,
@@ -1309,7 +1309,7 @@ async def get_workout_metrics(
     instances_by_workout: dict[int, list[dict]] = {}
 
     async def fetch_detail(wid: int) -> None:
-        async with ServiceClient(timeout=20.0) as client:
+        async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
             data = await client.get_json(
                 f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/{wid}",
                 headers=headers,
@@ -1320,7 +1320,7 @@ async def get_workout_metrics(
             details[wid] = data
 
     async def fetch_instances(wid: int) -> None:
-        async with ServiceClient(timeout=20.0) as client:
+        async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
             data = await client.get_json(
                 f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/instances/workouts/{wid}/instances",
                 headers=headers,
@@ -1349,7 +1349,7 @@ async def get_workout_metrics(
     equipment_by_ex_id: dict[int, str] = {}
     if exercise_ids:
         ids_query = ",".join(str(i) for i in sorted(exercise_ids))
-        async with ServiceClient(timeout=20.0) as client:
+        async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
             defs = await client.get_json(
                 f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions",
                 headers=headers,
@@ -1447,7 +1447,7 @@ async def get_workout_metrics(
 
     one_rm_series: list[dict] = []
     if mx == "1rm" or my == "1rm":
-        async with ServiceClient(timeout=20.0) as client:
+        async with ServiceClient(timeout=20.0, follow_redirects=False) as client:
             data = await client.get_json(
                 f"{gateway_main.USER_MAX_SERVICE_URL}/user-max/",
                 headers=headers,
@@ -1489,7 +1489,7 @@ async def get_workout_metrics(
             "range": {"from": start_dt.isoformat(), "to": end_dt.isoformat()},
             "items": items,
             "one_rm": one_rm_series,
-            "allowed_metrics": sorted(list(allowed)),
+            "allowed_metrics": sorted(allowed),
             "requested": {"x": mx, "y": my},
         }
     )
@@ -1497,216 +1497,220 @@ async def get_workout_metrics(
 
 @workouts_router.post("/supplements/food")
 async def create_food_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.post_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.get("/supplements/food/{food_id}")
 async def get_food_gateway(food_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/food")
 async def get_all_food_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.put("/supplements/food/{food_id}")
 async def update_food_gateway(food_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.put_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.delete("/supplements/food/{food_id}")
 async def delete_food_gateway(food_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.delete(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/food/{food_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.post("/supplements/supplement")
 async def create_supplement_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.post_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.get("/supplements/supplement/{supplement_id}")
 async def get_supplement_gateway(supplement_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/supplement")
 async def get_all_supplements_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.put("/supplements/supplement/{supplement_id}")
 async def update_supplement_gateway(supplement_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.put_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.delete("/supplements/supplement/{supplement_id}")
 async def delete_supplement_gateway(supplement_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.delete(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/supplement/{supplement_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.post("/supplements/medication")
 async def create_medication_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.post_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.get("/supplements/medication/{medication_id}")
 async def get_medication_gateway(medication_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/medication")
 async def get_all_medications_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.put("/supplements/medication/{medication_id}")
 async def update_medication_gateway(medication_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.put_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.delete("/supplements/medication/{medication_id}")
 async def delete_medication_gateway(medication_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.delete(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/medication/{medication_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.post("/supplements/session")
 async def create_session_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.post_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.get("/supplements/session/{session_id}")
 async def get_session_gateway(session_id: str, request: Request):
-    async with ServiceClient() as client:
+    safe_session_id = validate_path_segment(session_id)
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
-            headers=request.headers,
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{safe_session_id}",
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/session/user/{user_id}")
 async def get_sessions_by_user_id_gateway(user_id: str, request: Request):
-    async with ServiceClient() as client:
+    safe_user_id = validate_path_segment(user_id)
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/user/{user_id}",
-            headers=request.headers,
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/user/{safe_user_id}",
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/session/workout/{workout_id}")
 async def get_session_by_workout_id_gateway(workout_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/workout/{workout_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/session/applied-plan-workout/{applied_plan_workout_id}")
 async def get_session_by_applied_plan_workout_id_gateway(applied_plan_workout_id: int, request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/applied-plan-workout/{applied_plan_workout_id}",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.get("/supplements/session")
 async def get_all_sessions_gateway(request: Request):
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.get_json(
             f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session",
-            headers=request.headers,
+            headers=gateway_main._forward_headers(request),
         )
 
 
 @workouts_router.put("/supplements/session/{session_id}")
 async def update_session_gateway(session_id: str, request: Request):
-    async with ServiceClient() as client:
+    safe_session_id = validate_path_segment(session_id)
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.put_json(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
-            headers=request.headers,
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{safe_session_id}",
+            headers=gateway_main._forward_headers(request),
             body=await request.json(),
         )
 
 
 @workouts_router.delete("/supplements/session/{session_id}")
 async def delete_session_gateway(session_id: str, request: Request):
-    async with ServiceClient() as client:
+    safe_session_id = validate_path_segment(session_id)
+    async with ServiceClient(follow_redirects=False) as client:
         return await client.delete(
-            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{session_id}",
-            headers=request.headers,
+            f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/supplements/session/{safe_session_id}",
+            headers=gateway_main._forward_headers(request),
         )
 
 

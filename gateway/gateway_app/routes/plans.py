@@ -14,6 +14,7 @@ from gateway_app.grpc_clients import (
     grpc_client_manager,
 )
 from gateway_app.http_client import ServiceClient
+from gateway_app.security import validate_path_segment, validate_proxy_path
 
 plans_applied_router = APIRouter(prefix="/api/v1/plans/applied-plans")
 plans_calendar_router = APIRouter(prefix="/api/v1/plans/calendar-plans")
@@ -69,7 +70,7 @@ async def get_active_plan_workouts_summary(request: Request) -> Response:
 
     active_plan_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/applied-plans/active"
 
-    async with ServiceClient() as client:
+    async with ServiceClient(follow_redirects=False) as client:
         plan = await client.get_json(
             active_plan_url,
             headers=headers,
@@ -113,7 +114,7 @@ async def get_active_plan_workouts_summary(request: Request) -> Response:
     workouts_list: list[dict[str, Any]] = []
     try:
         list_url = f"{gateway_main.WORKOUTS_SERVICE_URL}/workouts/?applied_plan_id={applied_plan_id}"
-        async with httpx.AsyncClient(timeout=timeout) as http:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as http:
             res = await http.get(list_url, headers=headers)
         if res.status_code == 200:
             payload = res.json()
@@ -183,7 +184,7 @@ async def proxy_apply_plan(request: Request, plan_id: int) -> Response:
     timeout = httpx.Timeout(connect=connect_timeout, read=apply_timeout, write=apply_timeout, pool=connect_timeout)
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             body = await request.body()
             upstream = await client.request(
                 method=request.method,
@@ -228,25 +229,25 @@ async def proxy_apply_plan_macros_async(request: Request, applied_plan_id: int) 
 
 @plans_applied_router.get("/tasks/{task_id}")
 async def proxy_plans_task_status(request: Request, task_id: str) -> Response:
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/applied-plans/tasks/{task_id}"
+    safe_task_id = validate_path_segment(task_id)
+    target_path = validate_proxy_path(f"tasks/{safe_task_id}", "/plans/applied-plans")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @plans_applied_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_applied(request: Request, path: str = "") -> Response:
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/applied-plans{path}"
+    target_path = validate_proxy_path(path, "/plans/applied-plans")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @plans_calendar_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_calendar(request: Request, path: str = "") -> Response:
-    if not path:
-        target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/calendar-plans/"
-    else:
-        suffix = path if path.startswith("/") else f"/{path}"
-        target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/calendar-plans{suffix}"
+    target_path = "/plans/calendar-plans/" if not path else validate_proxy_path(path, "/plans/calendar-plans")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
@@ -260,29 +261,31 @@ async def create_calendar_plan(plan_data: schemas.CalendarPlanCreate, request: R
 
 @plans_instances_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_instances(request: Request, path: str = "") -> Response:
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/calendar-plan-instances{path}"
+    target_path = validate_proxy_path(path, "/plans/calendar-plan-instances")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @plans_mesocycles_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_mesocycles(request: Request, path: str = "") -> Response:
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/mesocycles{path}"
+    target_path = validate_proxy_path(path, "/plans/mesocycles")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @plans_templates_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_templates(request: Request, path: str = "") -> Response:
-    suffix = "" if not path else (path if path.startswith("/") else f"/{path}")
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/mesocycle-templates{suffix}"
+    target_path = validate_proxy_path(path, "/plans/mesocycle-templates")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @plans_adoption_router.api_route("{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_plans_adoption(request: Request, path: str = "") -> Response:
-    suffix = "" if not path else (path if path.startswith("/") else f"/{path}")
-    target_url = f"{gateway_main.PLANS_SERVICE_URL}/plans/adoption{suffix}"
+    target_path = validate_proxy_path(path, "/plans/adoption")
+    target_url = f"{gateway_main.PLANS_SERVICE_URL}{target_path}"
     headers = gateway_main._forward_headers(request)
     return await gateway_main._proxy_request(request, target_url, headers)

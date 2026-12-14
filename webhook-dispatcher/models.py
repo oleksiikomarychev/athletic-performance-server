@@ -21,6 +21,7 @@ class WebhookSubscription(Base):
     __tablename__ = "webhook_subscriptions"
 
     id = Column(PGUUID(as_uuid=True), primary_key=True)
+    owner_id = Column(String(255), nullable=True)
     service = Column(String(50), nullable=False)
     target_url = Column(String(2048), nullable=False)
     secret = Column(String(255), nullable=False)
@@ -31,7 +32,10 @@ class WebhookSubscription(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
-    __table_args__ = (Index("idx_webhook_subscriptions_active", "active", "service"),)
+    __table_args__ = (
+        Index("idx_webhook_subscriptions_active", "active", "service"),
+        Index("idx_webhook_subscriptions_owner_id", "owner_id"),
+    )
 
     def __repr__(self) -> str:
-        return f"<WebhookSubscription(id={self.id}, service={self.service}, active={self.active})>"
+        return f"<WebhookSubscription(id={self.id}, owner_id={self.owner_id}, service={self.service}, active={self.active})>"

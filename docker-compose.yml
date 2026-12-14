@@ -66,6 +66,8 @@ services:
       - RPE_TABLE_URL=http://rpe-service:8001/rpe/table
       - EXERCISES_SERVICE_URL=http://exercises-service:8002
       - PLANS_SERVICE_URL=http://plans-service:8005
+      - CRM_SERVICE_URL=http://crm-service:8008
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - HF_TOKEN=${HF_TOKEN}
       - APP_ENV=${APP_ENV}
@@ -441,6 +443,8 @@ services:
       - RPE_TABLE_URL=http://rpe-service:8001/rpe/table
       - EXERCISES_SERVICE_URL=http://exercises-service:8002
       - PLANS_SERVICE_URL=http://plans-service:8005
+      - CRM_SERVICE_URL=http://crm-service:8008
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - HF_TOKEN=${HF_TOKEN}
       - APP_ENV=${APP_ENV}
