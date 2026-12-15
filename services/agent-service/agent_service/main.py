@@ -16,6 +16,7 @@ from .observability import observe_span, propagate_trace_attributes
 from .routers import avatars, plan_mass_edit, training_plans
 from .routers.internal_purge import router as internal_purge_router
 from .services.event_dispatcher import EventDispatcher
+from .services.quota_service import AiQuotaError, check_and_consume_ai_quota
 from .services.simple_chat import simple_chat_generator
 
 configure_logging()
@@ -177,6 +178,11 @@ async def simple_chat_ws(websocket: WebSocket):
             msg_type = data.get("type")
             if msg_type == "message":
                 content = str(data.get("content", ""))
+                try:
+                    await check_and_consume_ai_quota(user_id, "chat")
+                except AiQuotaError as exc:
+                    await websocket.send_json(exc.to_ws_payload(session_id))
+                    continue
                 with (
                     observe_span(
                         "ws-simple-chat-turn",

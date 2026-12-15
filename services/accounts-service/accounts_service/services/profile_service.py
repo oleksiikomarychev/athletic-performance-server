@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import settings
 from ..models import UnitSystem, UserCoachingProfile, UserProfile, UserSettings
 from ..schemas import (
     CoachingEligibilityResponse,
@@ -121,7 +122,11 @@ def build_profile_response(data: ProfileData) -> ProfileResponse:
             created_at=data.settings.created_at,
             updated_at=data.settings.updated_at,
         ),
-        coaching=build_coaching_response(data.coaching),
+        coaching=build_coaching_response(
+            data.coaching,
+            is_public=bool(data.profile.is_public),
+            is_deleted=getattr(data.profile, "deleted_at", None) is not None,
+        ),
         coaching_eligibility=data.coaching_eligibility,
     )
 
@@ -156,8 +161,25 @@ async def get_existing_profile_data(db: AsyncSession, user_id: str) -> ProfileDa
     return ProfileData(profile=profile, settings=settings, coaching=coaching)
 
 
+def _build_coach_share_url(
+    entity: UserCoachingProfile | None,
+    *,
+    is_public: bool,
+    is_deleted: bool = False,
+) -> str | None:
+    if entity is None or is_deleted or not is_public or not bool(entity.enabled):
+        return None
+    base = (settings.PUBLIC_APP_BASE_URL or "").strip().rstrip("/")
+    if not base:
+        return None
+    return f"{base}/coaches/{entity.user_id}"
+
+
 def build_public_coaching_response(
     entity: UserCoachingProfile | None,
+    *,
+    is_public: bool = True,
+    is_deleted: bool = False,
 ) -> PublicCoachingProfileResponse | None:
     if entity is None:
         return None
@@ -172,7 +194,8 @@ def build_public_coaching_response(
         languages=list(entity.languages or []),
         rate_plan=rate_plan,
         rate_currency="USD",
-        billing_ready=bool(entity.stripe_connect_account_id),
+        billing_ready=bool(entity.enabled) or bool(entity.stripe_connect_account_id),
+        share_url=_build_coach_share_url(entity, is_public=is_public, is_deleted=is_deleted),
         average_rating=entity.average_rating,
         review_count=int(entity.review_count or 0),
         created_at=entity.created_at,
@@ -194,7 +217,11 @@ def build_public_profile_response(data: ProfileData) -> PublicProfileResponse:
         last_active_at=data.profile.last_active_at,
         created_at=data.profile.created_at,
         settings=PublicSettingsProjection(training_data_public=training_public),
-        coaching=build_public_coaching_response(data.coaching),
+        coaching=build_public_coaching_response(
+            data.coaching,
+            is_public=bool(data.profile.is_public),
+            is_deleted=getattr(data.profile, "deleted_at", None) is not None,
+        ),
     )
 
 
@@ -221,6 +248,9 @@ def build_internal_billing_response(data: ProfileData) -> InternalBillingProfile
 
 def build_coaching_response(
     entity: UserCoachingProfile | None,
+    *,
+    is_public: bool = True,
+    is_deleted: bool = False,
 ) -> CoachingProfileResponse | None:
     """Convert UserCoachingProfile entity into CoachingProfileResponse schema."""
     if entity is None:
@@ -238,7 +268,8 @@ def build_coaching_response(
         languages=list(entity.languages or []),
         rate_plan=rate_plan,
         rate_currency="USD",
-        billing_ready=bool(entity.stripe_connect_account_id),
+        billing_ready=bool(entity.enabled) or bool(entity.stripe_connect_account_id),
+        share_url=_build_coach_share_url(entity, is_public=is_public, is_deleted=is_deleted),
         average_rating=entity.average_rating,
         review_count=int(entity.review_count or 0),
         stripe_connect_account_id=entity.stripe_connect_account_id,

@@ -75,8 +75,6 @@ async def list_users(
 
     if coach:
         coaching_conditions.append(UserCoachingProfile.enabled.is_(True))
-        coaching_conditions.append(UserCoachingProfile.stripe_connect_account_id.is_not(None))
-        coaching_conditions.append(UserCoachingProfile.stripe_connect_account_id != "")
 
     if specializations:
         norm_specs = [s.strip().lower() for s in specializations if s and s.strip()]
@@ -133,8 +131,6 @@ async def search_coaches_catalog(
         UserCoachingProfile.enabled.is_(True),
         UserCoachingProfile.rate_amount_minor.is_not(None),
         UserCoachingProfile.rate_amount_minor > 0,
-        UserCoachingProfile.stripe_connect_account_id.is_not(None),
-        UserCoachingProfile.stripe_connect_account_id != "",
     ]
 
     q_clean = (q or "").strip()
@@ -239,7 +235,7 @@ async def search_coaches_catalog(
             languages=list(u.coaching.languages or []) if u.coaching else [],
             rate_amount_minor=int(u.coaching.rate_amount_minor or 0) if u.coaching else 0,
             rate_currency="USD",
-            billing_ready=bool(u.coaching.stripe_connect_account_id) if u.coaching else False,
+            billing_ready=True,
             average_rating=u.coaching.average_rating if u.coaching else None,
             review_count=int(u.coaching.review_count or 0) if u.coaching else 0,
             last_active_at=u.last_active_at,

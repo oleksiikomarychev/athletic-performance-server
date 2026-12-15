@@ -7,6 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import grpc
 import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
 from accounts_service import schemas
 from accounts_service.config import Settings, get_settings, settings
 from accounts_service.dependencies import get_current_user_id, get_db
@@ -20,8 +23,6 @@ from accounts_service.grpc_server import (
 from accounts_service.main import app
 from accounts_service.models import UnitSystem, UserAvatar, UserCoachingProfile, UserProfile, UserSettings
 from accounts_service.services import profile_service, users_service
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 # --- 1. Settings & Config Tests ---
 
@@ -273,7 +274,7 @@ def test_health_endpoint(test_client):
 
 def test_get_profile_me(test_client):
     """Verify GET /profile/me returns current user profile."""
-    client, _, profile, settings_obj = test_client
+    client, _, _profile, _settings_obj = test_client
     resp = client.get("/profile/me")
     assert resp.status_code == 200
     data = resp.json()
@@ -284,7 +285,7 @@ def test_get_profile_me(test_client):
 
 def test_update_profile_me(test_client):
     """Verify PATCH /profile/me updates user attributes."""
-    client, mock_db, profile, _ = test_client
+    client, _mock_db, profile, _ = test_client
     payload = {"display_name": "Updated Name", "bio": "New bio", "bodyweight_kg": 76.5}
     resp = client.patch("/profile/me", json=payload)
     assert resp.status_code == 200
@@ -303,7 +304,7 @@ def test_update_profile_me_empty_display_name(test_client):
 
 def test_get_and_patch_settings(test_client):
     """Verify GET and PATCH /profile/settings including training_data_public."""
-    client, _, _, settings_obj = test_client
+    client, _, _, _settings_obj = test_client
     # GET settings (default training_data_public is True)
     resp = client.get("/profile/settings")
     assert resp.status_code == 200
@@ -538,8 +539,8 @@ async def test_coaches_catalog_bayesian_ranking_and_facets():
 
 
 @pytest.mark.asyncio
-async def test_coaches_catalog_and_list_require_payout_account():
-    """Storefront queries (catalog and coach=true directory) must require non-empty stripe_connect_account_id."""
+async def test_coaches_catalog_and_list_do_not_require_payout_account():
+    """Storefront queries (catalog and coach=true directory) list published Freemium coaches without payout account."""
     from sqlalchemy.dialects import postgresql
 
     executed_sql: list[str] = []
@@ -562,16 +563,52 @@ async def test_coaches_catalog_and_list_require_payout_account():
     catalog_where = catalog_sql.split("WHERE ", 1)[1]
     coaches_list_where = coaches_list_sql.split("WHERE ", 1)[1]
     all_users_where = all_users_sql.split("WHERE ", 1)[1]
-    assert "stripe_connect_account_id IS NOT NULL" in catalog_where
-    assert "stripe_connect_account_id !=" in catalog_where
-    assert "stripe_connect_account_id IS NOT NULL" in coaches_list_where
-    assert "stripe_connect_account_id !=" in coaches_list_where
+    assert "user_coaching_profiles.enabled IS true" in catalog_where
+    assert "stripe_connect_account_id" not in catalog_where
+    assert "stripe_connect_account_id" not in coaches_list_where
     assert "stripe_connect_account_id" not in all_users_where
+
+
+def test_coach_share_url_only_for_published_public_coaches():
+    """coaching.share_url is exposed only when profile is public, non-deleted, and coaching.enabled=True."""
+    from datetime import UTC, datetime
+
+    from accounts_service.models import UserCoachingProfile
+    from accounts_service.services.profile_service import build_coaching_response, build_public_coaching_response
+
+    now = datetime.now(UTC)
+    enabled_entity = UserCoachingProfile(
+        user_id="coach_share_1",
+        enabled=True,
+        tagline="Strength coach",
+        specializations=["strength"],
+        languages=["en"],
+        rate_amount_minor=5000,
+        created_at=now,
+        updated_at=now,
+    )
+    pub_resp = build_public_coaching_response(enabled_entity, is_public=True, is_deleted=False)
+    owner_resp = build_coaching_response(enabled_entity, is_public=True, is_deleted=False)
+    assert pub_resp is not None and pub_resp.share_url is not None
+    assert pub_resp.share_url.endswith("/coaches/coach_share_1")
+    assert owner_resp is not None and owner_resp.share_url == pub_resp.share_url
+
+    private_resp = build_public_coaching_response(enabled_entity, is_public=False, is_deleted=False)
+    assert private_resp is not None and private_resp.share_url is None
+
+    disabled_entity = UserCoachingProfile(
+        user_id="coach_share_2",
+        enabled=False,
+        created_at=now,
+        updated_at=now,
+    )
+    disabled_resp = build_public_coaching_response(disabled_entity, is_public=True, is_deleted=False)
+    assert disabled_resp is not None and disabled_resp.share_url is None
 
 
 def test_update_coaching_rating_crm(test_client):
     """Verify internal PATCH /profile/{user_id}/coaching requires X-Internal-Secret."""
-    client, mock_db, _, _ = test_client
+    client, _mock_db, _, _ = test_client
     with patch.object(settings, "INTERNAL_GATEWAY_SECRET", "crm-secret"):
         # Missing or wrong secret -> 403
         assert (

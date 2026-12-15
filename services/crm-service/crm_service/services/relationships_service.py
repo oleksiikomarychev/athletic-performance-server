@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import structlog
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -281,22 +281,16 @@ async def create_link(
             status_code=status.HTTP_409_CONFLICT,
             detail="Coach is not available for coaching",
         )
-    billing_ready = coaching.get("billing_ready")
-    if billing_ready is None:
-        billing_ready = bool(coaching.get("stripe_connect_account_id"))
-    if not billing_ready:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Coach payout account is not configured",
-        )
 
     note_value = payload.note.strip() if payload.note and payload.note.strip() else None
     expires_at = now + timedelta(days=max(1, settings.LINK_PENDING_TTL_DAYS))
+    settlement_mode = (settings.DEFAULT_SETTLEMENT_MODE or "off_platform").strip() or "off_platform"
 
     link = CoachAthleteLink(
         coach_id=resolved_coach_id,
         athlete_id=resolved_athlete_id,
         status=CoachAthleteStatus.pending.value,
+        settlement_mode=settlement_mode,
         note=note_value,
         expires_at=expires_at,
     )
@@ -740,18 +734,86 @@ async def update_link_status(
     old_status = link.status
     target = payload.status
 
-    if target == CoachAthleteStatus.active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Manual activation is not allowed; link activates automatically after payment confirmation",
-        )
     if target == CoachAthleteStatus.expired:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Expired status is managed by the system",
         )
 
-    if old_status == CoachAthleteStatus.pending.value:
+    just_activated = False
+    if target == CoachAthleteStatus.active:
+        if not is_coach:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only coach can activate a coaching relationship",
+            )
+        link_mode = (getattr(link, "settlement_mode", None) or "off_platform").strip()
+        if link_mode != "off_platform":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Manual activation is not allowed for platform-managed links; link activates automatically after payment confirmation",
+            )
+        if old_status not in (CoachAthleteStatus.pending.value, CoachAthleteStatus.accepted.value):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Invalid transition from '{old_status}' to '{target.value}'",
+            )
+
+        from .entitlement_service import get_settlement_ledger_hook
+        from .subscription_client import get_user_entitlement_snapshot
+
+        snapshot = await get_user_entitlement_snapshot(str(link.coach_id))
+
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(74101, hashtext(:coach_id))"),
+                {"coach_id": str(link.coach_id)},
+            )
+
+        active_count = int(
+            (
+                await db.execute(
+                    select(func.count(CoachAthleteLink.id)).where(
+                        CoachAthleteLink.coach_id == link.coach_id,
+                        CoachAthleteLink.status == CoachAthleteStatus.active.value,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if snapshot.max_active_athletes is not None and active_count >= snapshot.max_active_athletes:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "detail": "Coach active athlete limit reached",
+                    "error_code": "COACH_ATHLETE_LIMIT_REACHED",
+                    "max_active_athletes": snapshot.max_active_athletes,
+                },
+            )
+
+        link.status = CoachAthleteStatus.active.value
+        link.accepted_at = link.accepted_at or now
+        link.activated_at = now
+        link.expires_at = None
+
+        entitlement = CoachingEntitlement(
+            link_id=link.id,
+            coach_id=str(link.coach_id),
+            athlete_id=str(link.athlete_id),
+            provider="off_platform",
+            status="active",
+            amount_minor=0,
+            currency="USD",
+            current_period_start=now,
+            current_period_end=None,
+            cancel_at_period_end=False,
+        )
+        db.add(entitlement)
+        await db.flush()
+        await get_settlement_ledger_hook().on_entitlement_activated(db, entitlement)
+        just_activated = True
+    elif old_status == CoachAthleteStatus.pending.value:
         if target == CoachAthleteStatus.accepted:
             if not is_coach:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only coach can accept a request")
@@ -829,6 +891,11 @@ async def update_link_status(
 
     await db.commit()
     await db.refresh(link)
+    if just_activated and not link.channel_id:
+        try:
+            await ensure_messaging_channel_for_link(db, link)
+        except Exception:
+            logger.warning("update_link_status_channel_attach_failed", link_id=link.id, exc_info=True)
     return CoachAthleteLinkResponse.model_validate(link)
 
 

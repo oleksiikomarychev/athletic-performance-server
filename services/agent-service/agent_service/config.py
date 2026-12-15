@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     PLANS_SERVICE_URL: str = os.getenv("PLANS_SERVICE_URL", "http://plans-service:8005")
     WORKOUTS_SERVICE_URL: str = os.getenv("WORKOUTS_SERVICE_URL", "http://workouts-service:8004")
     CRM_SERVICE_URL: str = os.getenv("CRM_SERVICE_URL", "http://crm-service:8008")
+    ACCOUNTS_SERVICE_URL: str = os.getenv("ACCOUNTS_SERVICE_URL", "http://accounts-service:8007")
+    SUBSCRIPTION_CACHE_TTL_SECONDS: float = float(os.getenv("SUBSCRIPTION_CACHE_TTL_SECONDS", "30.0"))
     RPE_SERVICE_URL: str = os.getenv("RPE_SERVICE_URL", "http://rpe-service:8001")
     RPE_TABLE_URL: str = os.getenv("RPE_TABLE_URL", "http://rpe-service:8001/rpe/table")
 

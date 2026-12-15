@@ -15,6 +15,7 @@ from .message_handlers import (
     MassEditFlexHandler,
     PlainChatHandler,
 )
+from .quota_service import AiQuotaError, check_and_consume_ai_quota
 
 
 class EventDispatcher:
@@ -139,37 +140,39 @@ class EventDispatcher:
 
         command["mode"] = "apply"
 
-        with observe_span(
-            "ws-direct-apply",
-            as_type="tool",
-            input={"variant": variant, "applied_plan_id": applied_plan_id, "command": command},
-        ) as root_obs:
-            with propagate_trace_attributes(
+        with (
+            observe_span(
+                "ws-direct-apply",
+                as_type="tool",
+                input={"variant": variant, "applied_plan_id": applied_plan_id, "command": command},
+            ) as root_obs,
+            propagate_trace_attributes(
                 user_id=user_id,
                 session_id=session_id,
                 tags=["feature:direct_apply", "variant:applied_plan", f"env:{settings.APP_ENV}"],
                 metadata={"transport": "ws_chat", "applied_plan_id": str(applied_plan_id)},
                 trace_name="ws-direct-apply",
-            ):
-                try:
-                    summary = await apply_applied_mass_edit_to_plan(
-                        applied_plan_id=applied_plan_id,
-                        user_id=user_id,
-                        command=command,
-                    )
-                    root_obs.update(output=summary)
-                except Exception as exc:  # pragma: no cover - best-effort logging
-                    root_obs.update(level="ERROR", status_message=str(exc)[:300])
-                    self.logger.exception("applied_mass_edit_apply_from_preview_failed", exc_info=exc)
-                    await websocket.send_json(
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": "Не удалось применить изменения к активному плану.",
-                            "session_id": session_id,
-                        }
-                    )
-                    return
+            ),
+        ):
+            try:
+                summary = await apply_applied_mass_edit_to_plan(
+                    applied_plan_id=applied_plan_id,
+                    user_id=user_id,
+                    command=command,
+                )
+                root_obs.update(output=summary)
+            except Exception as exc:  # pragma: no cover - best-effort logging
+                root_obs.update(level="ERROR", status_message=str(exc)[:300])
+                self.logger.exception("applied_mass_edit_apply_from_preview_failed", exc_info=exc)
+                await websocket.send_json(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": "Не удалось применить изменения к активному плану.",
+                        "session_id": session_id,
+                    }
+                )
+                return
 
         w_matched = summary.get("workouts_matched", 0)
         s_modified = summary.get("sets_modified", 0)
@@ -281,51 +284,53 @@ class EventDispatcher:
         if status_in is not None and not isinstance(status_in, list):
             status_in = None
 
-        with observe_span(
-            "ws-direct-apply",
-            as_type="tool",
-            input={
-                "variant": variant,
-                "applied_plan_id": applied_plan_id,
-                "from_date": from_date_val,
-                "to_date": to_date_val,
-                "days": days,
-                "action_type": action_type,
-            },
-        ) as root_obs:
-            with propagate_trace_attributes(
+        with (
+            observe_span(
+                "ws-direct-apply",
+                as_type="tool",
+                input={
+                    "variant": variant,
+                    "applied_plan_id": applied_plan_id,
+                    "from_date": from_date_val,
+                    "to_date": to_date_val,
+                    "days": days,
+                    "action_type": action_type,
+                },
+            ) as root_obs,
+            propagate_trace_attributes(
                 user_id=user_id,
                 session_id=session_id,
                 tags=["feature:direct_apply", "variant:applied_schedule_shift", f"env:{settings.APP_ENV}"],
                 metadata={"transport": "ws_chat", "applied_plan_id": str(applied_plan_id)},
                 trace_name="ws-direct-apply",
-            ):
-                try:
-                    summary = await shift_applied_plan_schedule(
-                        applied_plan_id=applied_plan_id,
-                        user_id=user_id,
-                        from_date=from_date_val,
-                        to_date=to_date_val,
-                        days=days,
-                        new_rest_days=new_rest_days,
-                        action_type=action_type,
-                        only_future=only_future,
-                        status_in=status_in,
-                        mode="apply",
-                    )
-                    root_obs.update(output=summary)
-                except Exception as exc:  # pragma: no cover - best-effort logging
-                    root_obs.update(level="ERROR", status_message=str(exc)[:300])
-                    self.logger.exception("applied_schedule_shift_apply_from_preview_failed", exc_info=exc)
-                    await websocket.send_json(
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": "Не удалось применить сдвиг расписания активного плана.",
-                            "session_id": session_id,
-                        }
-                    )
-                    return
+            ),
+        ):
+            try:
+                summary = await shift_applied_plan_schedule(
+                    applied_plan_id=applied_plan_id,
+                    user_id=user_id,
+                    from_date=from_date_val,
+                    to_date=to_date_val,
+                    days=days,
+                    new_rest_days=new_rest_days,
+                    action_type=action_type,
+                    only_future=only_future,
+                    status_in=status_in,
+                    mode="apply",
+                )
+                root_obs.update(output=summary)
+            except Exception as exc:  # pragma: no cover - best-effort logging
+                root_obs.update(level="ERROR", status_message=str(exc)[:300])
+                self.logger.exception("applied_schedule_shift_apply_from_preview_failed", exc_info=exc)
+                await websocket.send_json(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": "Не удалось применить сдвиг расписания активного плана.",
+                        "session_id": session_id,
+                    }
+                )
+                return
 
         w_shifted = summary.get("workouts_shifted", 0)
         d_applied = summary.get("days", days)
@@ -366,6 +371,17 @@ class EventDispatcher:
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any], str, bool]:
         content = str(data.get("content", ""))
         command = self.message_command_parser.parse(content)
+        quota_feature = (
+            "mass_edit"
+            if command.kind in (MessageCommandKind.MASS_EDIT_ACTIVE, MessageCommandKind.MASS_EDIT_FLEX)
+            else "chat"
+        )
+        try:
+            await check_and_consume_ai_quota(user_id, quota_feature)
+        except AiQuotaError as exc:
+            await websocket.send_json(exc.to_ws_payload(session_id))
+            return chat_state, fsm_state, session_context, mode, True
+
         screen = session_context.get("screen")
         tags = [
             "feature:ws_chat",
@@ -385,99 +401,101 @@ class EventDispatcher:
             "applied_plan_id": session_context.get("applied_plan_id"),
         }
 
-        with observe_span(
-            "ws-chat-turn",
-            as_type="span",
-            input={"message": content, "screen": screen, "mode": mode},
-        ) as root_obs:
-            with propagate_trace_attributes(
+        with (
+            observe_span(
+                "ws-chat-turn",
+                as_type="span",
+                input={"message": content, "screen": screen, "mode": mode},
+            ) as root_obs,
+            propagate_trace_attributes(
                 user_id=user_id,
                 session_id=session_id,
                 tags=tags,
                 metadata=trace_meta,
                 trace_name="ws-chat-turn",
-            ):
-                with capture_turn_outputs() as turn_outputs:
-                    if command.kind == MessageCommandKind.MASS_EDIT_ACTIVE:
-                        res = await self.mass_edit_active_handler.handle(
-                            command=command,
-                            websocket=websocket,
-                            session_id=session_id,
-                            user_id=user_id,
-                            chat_state=chat_state,
-                            fsm_state=fsm_state,
-                            session_context=session_context,
-                            mode=mode,
-                        )
-                        root_obs.update(
-                            output={
-                                "reply": "\n".join(turn_outputs) if turn_outputs else None,
-                                "mode": res[3],
-                                "handled": res[4],
-                                "command": command.kind.value,
-                            }
-                        )
-                        return res
+            ),
+            capture_turn_outputs() as turn_outputs,
+        ):
+            if command.kind == MessageCommandKind.MASS_EDIT_ACTIVE:
+                res = await self.mass_edit_active_handler.handle(
+                    command=command,
+                    websocket=websocket,
+                    session_id=session_id,
+                    user_id=user_id,
+                    chat_state=chat_state,
+                    fsm_state=fsm_state,
+                    session_context=session_context,
+                    mode=mode,
+                )
+                root_obs.update(
+                    output={
+                        "reply": "\n".join(turn_outputs) if turn_outputs else None,
+                        "mode": res[3],
+                        "handled": res[4],
+                        "command": command.kind.value,
+                    }
+                )
+                return res
 
-                    if command.kind == MessageCommandKind.MASS_EDIT_FLEX:
-                        res = await self.mass_edit_flex_handler.handle(
-                            command=command,
-                            websocket=websocket,
-                            session_id=session_id,
-                            user_id=user_id,
-                            chat_state=chat_state,
-                            fsm_state=fsm_state,
-                            session_context=session_context,
-                            mode=mode,
-                        )
-                        root_obs.update(
-                            output={
-                                "reply": "\n".join(turn_outputs) if turn_outputs else None,
-                                "mode": res[3],
-                                "handled": res[4],
-                                "command": command.kind.value,
-                            }
-                        )
-                        return res
+            if command.kind == MessageCommandKind.MASS_EDIT_FLEX:
+                res = await self.mass_edit_flex_handler.handle(
+                    command=command,
+                    websocket=websocket,
+                    session_id=session_id,
+                    user_id=user_id,
+                    chat_state=chat_state,
+                    fsm_state=fsm_state,
+                    session_context=session_context,
+                    mode=mode,
+                )
+                root_obs.update(
+                    output={
+                        "reply": "\n".join(turn_outputs) if turn_outputs else None,
+                        "mode": res[3],
+                        "handled": res[4],
+                        "command": command.kind.value,
+                    }
+                )
+                return res
 
-                    chat_state, fsm_state, session_context, mode, handled = await self.fsm_handler.handle(
-                        command=command,
-                        content=content,
-                        websocket=websocket,
-                        session_id=session_id,
-                        user_id=user_id,
-                        chat_state=chat_state,
-                        fsm_state=fsm_state,
-                        session_context=session_context,
-                        mode=mode,
-                    )
-                    if handled:
-                        root_obs.update(
-                            output={
-                                "reply": "\n".join(turn_outputs) if turn_outputs else None,
-                                "mode": mode,
-                                "handled": True,
-                                "flow": "fsm",
-                            }
-                        )
-                        return chat_state, fsm_state, session_context, mode, True
+            chat_state, fsm_state, session_context, mode, handled = await self.fsm_handler.handle(
+                command=command,
+                content=content,
+                websocket=websocket,
+                session_id=session_id,
+                user_id=user_id,
+                chat_state=chat_state,
+                fsm_state=fsm_state,
+                session_context=session_context,
+                mode=mode,
+            )
+            if handled:
+                root_obs.update(
+                    output={
+                        "reply": "\n".join(turn_outputs) if turn_outputs else None,
+                        "mode": mode,
+                        "handled": True,
+                        "flow": "fsm",
+                    }
+                )
+                return chat_state, fsm_state, session_context, mode, True
 
-                    res = await self.plain_chat_handler.handle(
-                        content=content,
-                        websocket=websocket,
-                        session_id=session_id,
-                        user_id=user_id,
-                        chat_state=chat_state,
-                        fsm_state=fsm_state,
-                        session_context=session_context,
-                        mode=mode,
-                    )
-                    root_obs.update(
-                        output={
-                            "reply": "\n".join(turn_outputs) if turn_outputs else None,
-                            "mode": res[3],
-                            "handled": res[4],
-                            "flow": "plain",
-                        }
-                    )
-                    return res
+            res = await self.plain_chat_handler.handle(
+                content=content,
+                websocket=websocket,
+                session_id=session_id,
+                user_id=user_id,
+                chat_state=chat_state,
+                fsm_state=fsm_state,
+                session_context=session_context,
+                mode=mode,
+            )
+            root_obs.update(
+                output={
+                    "reply": "\n".join(turn_outputs) if turn_outputs else None,
+                    "mode": res[3],
+                    "handled": res[4],
+                    "flow": "plain",
+                }
+            )
+            return res

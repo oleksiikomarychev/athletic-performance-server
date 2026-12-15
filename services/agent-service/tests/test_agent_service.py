@@ -2,26 +2,25 @@
 
 from __future__ import annotations
 
-import io
-from datetime import UTC, datetime
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
 from agent_service.config import Settings, get_settings, settings
 from agent_service.database import Base, SessionLocal, engine, get_db
 from agent_service.dependencies import get_current_user_id
 from agent_service.main import app
-from agent_service.models import Avatar, GeneratedPlan
-from agent_service.schemas import (
-    mass_edit as mass_edit_schemas,
-    task_responses as task_schemas,
-    training_plans as plan_schemas,
-    user_data as user_schemas,
-)
+from agent_service.models import AiUsageCounter, Avatar, GeneratedPlan
+from agent_service.schemas import mass_edit as mass_edit_schemas
+from agent_service.schemas import task_responses as task_schemas
+from agent_service.schemas import training_plans as plan_schemas
+from agent_service.schemas import user_data as user_schemas
 from agent_service.services.plans_service import save_plan_to_plans_service
+from agent_service.services.quota_service import AgentEntitlementSnapshot
 from agent_service.services.rpe_rpc import notify_rpe_plan_created
-from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
 
 # Setup in-memory DB tables for tests
 Base.metadata.create_all(bind=engine)
@@ -34,10 +33,33 @@ def clean_db():
     try:
         session.query(GeneratedPlan).delete()
         session.query(Avatar).delete()
+        session.query(AiUsageCounter).delete()
         session.commit()
     finally:
         session.close()
     yield
+
+
+@pytest.fixture(autouse=True)
+def mock_subscription_snapshot():
+    """Allow AI endpoints in unit tests without live accounts-service HTTP calls."""
+    snap = AgentEntitlementSnapshot(
+        user_id="test-user-123",
+        ai_plan="ai_subscribe",
+        has_unlimited_ai=True,
+        free_ai_limits={},
+        paid_ai_fair_use_limits={
+            "chat_messages_per_month": 1000,
+            "plan_generations_per_month": 50,
+            "mass_edits_per_month": 200,
+            "avatars_per_month": 100,
+        },
+    )
+    with patch(
+        "agent_service.services.quota_service.fetch_entitlement_snapshot",
+        new=AsyncMock(return_value=snap),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -318,12 +340,16 @@ def test_training_plans_endpoints(mock_enqueue, client):
     assert resp.json()["task_id"] == "test-task-uuid-1"
 
     # Generate plan with rationale
-    resp = client.post("/training-plans/generate-plan-with-rationale/", json=payload, headers={"X-User-Id": "test-user-123"})
+    resp = client.post(
+        "/training-plans/generate-plan-with-rationale/", json=payload, headers={"X-User-Id": "test-user-123"}
+    )
     assert resp.status_code == 200
     assert resp.json()["task_id"] == "test-task-uuid-1"
 
     # Generate plan with summary
-    resp = client.post("/training-plans/generate-plan-with-summary/", json=payload, headers={"X-User-Id": "test-user-123"})
+    resp = client.post(
+        "/training-plans/generate-plan-with-summary/", json=payload, headers={"X-User-Id": "test-user-123"}
+    )
     assert resp.status_code == 200
     assert resp.json()["task_id"] == "test-task-uuid-1"
 

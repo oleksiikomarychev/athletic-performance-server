@@ -40,11 +40,13 @@ class CoachAthleteLinkResponse(BaseModel):
     coach_id: str
     athlete_id: str
     status: CoachAthleteStatus
+    settlement_mode: str = "off_platform"
     note: str | None = None
     channel_id: str | None = None
     created_at: datetime
     updated_at: datetime
     accepted_at: datetime | None = None
+    activated_at: datetime | None = None
     expires_at: datetime | None = None
     ended_at: datetime | None = None
     ended_reason: str | None = None

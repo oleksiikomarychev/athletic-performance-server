@@ -54,6 +54,7 @@ from gateway_app.routes.plans import (
 from gateway_app.routes.rpe import rpe_router
 from gateway_app.routes.sessions import sessions_router
 from gateway_app.routes.social import social_router
+from gateway_app.routes.subscriptions import subscriptions_router
 from gateway_app.routes.user_max import user_max_router
 from gateway_app.routes.workouts import workout_metrics_router, workouts_router
 from gateway_app.security import (
@@ -219,6 +220,11 @@ _PUBLIC_PATHS = {
     "/stripe/connect/return",
     "/stripe/connect/refresh",
     "/api/v1/crm/billing/stripe/webhook",
+    "/api/v1/subscriptions/webhooks/revenuecat",
+}
+_PUBLIC_POST_PATHS = {
+    "/api/v1/crm/billing/stripe/webhook",
+    "/api/v1/subscriptions/webhooks/revenuecat",
 }
 _INTERNAL_GATEWAY_SECRET = (os.getenv("INTERNAL_GATEWAY_SECRET") or "").strip()
 
@@ -306,6 +312,8 @@ def _initialize_firebase_app() -> None:
 
 
 def _is_public_route(method: str, path: str) -> bool:
+    if method == "POST" and path in _PUBLIC_POST_PATHS:
+        return True
     if method in ("GET", "HEAD"):
         if path in _PUBLIC_PATHS:
             return True
@@ -968,5 +976,6 @@ app.include_router(analytics_router)
 app.include_router(crm_router)
 app.include_router(agent_router)
 app.include_router(account_router)
+app.include_router(subscriptions_router)
 app.include_router(social_router)
 app.include_router(messaging_router)

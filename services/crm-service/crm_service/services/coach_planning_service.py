@@ -19,6 +19,7 @@ from ..models.relationships import CoachAthleteLink
 from ..schemas.coach_planning import CoachWorkoutsMassEditRequest
 from .entitlement_service import has_active_entitlement_for_link
 from .relationships_service import _log_coach_athlete_event, expire_stale_links
+from .subscription_client import get_unfrozen_active_link_ids, get_user_entitlement_snapshot
 
 logger = structlog.get_logger(__name__)
 
@@ -51,6 +52,21 @@ async def ensure_active_entitled_link(db: AsyncSession, coach_id: str, athlete_i
     has_active = await has_active_entitlement_for_link(db, link_id=link.id)
     if not has_active:
         raise SubscriptionRequiredError()
+    snapshot = await get_user_entitlement_snapshot(coach_id)
+    unfrozen_ids = await get_unfrozen_active_link_ids(
+        db,
+        coach_id,
+        max_active_athletes=snapshot.max_active_athletes,
+    )
+    if unfrozen_ids is not None and link.id not in unfrozen_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "detail": "CoachPro subscription required to access athletes beyond free limit",
+                "error_code": "COACH_PRO_REQUIRED",
+                "max_active_athletes": snapshot.max_active_athletes,
+            },
+        )
     return link
 
 

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("CRM_DATABASE_URL", "postgresql+asyncpg://postgres:test@127.0.0.1:5432/crm_unit_test")
 
 import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
 from crm_service import schemas
 from crm_service.config import Settings, get_settings, settings
 from crm_service.database import resolve_database_url
@@ -17,8 +20,6 @@ from crm_service.main import app
 from crm_service.schemas.coach_planning import EffortType, ExerciseSet
 from crm_service.schemas.relationships import CoachAthleteStatus
 from crm_service.services import analytics_service, relationships_service
-from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 # --- 1. Settings & Config Tests ---
 
@@ -276,6 +277,9 @@ async def test_create_link_missing_both_ids_raises():
 def test_client():
     """Create a FastAPI test client with mocked dependencies."""
     mock_session = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.scalars.return_value.all.return_value = []
+    mock_session.execute.return_value = mock_result
 
     async def override_get_db():
         yield mock_session
@@ -374,6 +378,7 @@ def test_get_my_athletes_analytics(test_client):
 def test_stripe_adapter_cancel_subscription_modes():
     """Verify StripeBillingAdapter.cancel_subscription handles missing config, idempotency, and provider errors."""
     import stripe
+
     from crm_service.services.billing_service import StripeBillingAdapter
 
     no_key_adapter = StripeBillingAdapter(secret_key="")
