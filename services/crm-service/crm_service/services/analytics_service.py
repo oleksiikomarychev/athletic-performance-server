@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta
 
 import httpx
@@ -18,6 +19,7 @@ from ..schemas.analytics import (
 from .coach_planning_service import ensure_active_entitled_link
 from .entitlement_service import has_active_entitlement_for_link
 from .relationships_service import expire_stale_links
+from .subscription_client import get_unfrozen_active_link_ids, get_user_entitlement_snapshot
 
 
 async def _fetch_sessions_for_athlete(athlete_id: str, weeks: int) -> list[dict]:
@@ -110,7 +112,7 @@ def _aggregate_plan_metrics(
     total_effort = 0.0
     total_effort_weight = 0.0
     total_volume = 0.0
-    rpe_bins: dict[int, float] = {i: 0.0 for i in range(1, 11)}
+    rpe_bins: dict[int, float] = dict.fromkeys(range(1, 11), 0.0)
     total_rpe_weight = 0.0
 
     for it in plan_items:
@@ -127,10 +129,8 @@ def _aggregate_plan_metrics(
         total_volume += v
 
         weight = 0.0
-        try:
+        with contextlib.suppress(Exception):
             weight = float(sets_count)
-        except Exception:
-            pass
 
         if intensity is not None and weight > 0.0:
             try:
@@ -149,7 +149,7 @@ def _aggregate_plan_metrics(
             if e is not None:
                 total_effort += e * weight
                 total_effort_weight += weight
-                rpe_int = int(round(e))
+                rpe_int = round(e)
                 if rpe_int < 1:
                     rpe_int = 1
                 elif rpe_int > 10:
@@ -249,8 +249,16 @@ async def get_coach_athletes_analytics(
     )
     res = await db.execute(stmt)
     candidate_links: list[CoachAthleteLink] = list(res.scalars().all())
+    snapshot = await get_user_entitlement_snapshot(coach_id)
+    unfrozen_ids = await get_unfrozen_active_link_ids(
+        db,
+        coach_id,
+        max_active_athletes=snapshot.max_active_athletes,
+    )
     links: list[CoachAthleteLink] = []
     for link in candidate_links:
+        if unfrozen_ids is not None and link.id not in unfrozen_ids:
+            continue
         if await has_active_entitlement_for_link(db, link.id):
             links.append(link)
 
@@ -379,9 +387,9 @@ async def get_coach_summary_analytics(
     segment_counts: dict[str, int] = {}
 
     for a in detailed.athletes:
-        if a.sessions_count == 0:
-            inactive_athletes_count += 1
-        elif a.days_since_last_workout is not None and a.days_since_last_workout >= inactive_threshold:
+        if a.sessions_count == 0 or (
+            a.days_since_last_workout is not None and a.days_since_last_workout >= inactive_threshold
+        ):
             inactive_athletes_count += 1
 
         if a.plan_adherence is not None:

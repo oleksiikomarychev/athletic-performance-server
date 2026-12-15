@@ -65,6 +65,13 @@ COMMANDS = {
         "sys.exit(subprocess.call(['uv', 'run', '--package', 'api-gateway', '--no-sync', 'pytest', "
         "'gateway/tests/test_perimeter_security.py', '-q', '--tb=short'], env=env))",
     ],
+    "gateway-subscriptions": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='gateway/proto_gen:gateway'); "
+        "sys.exit(subprocess.call(['uv', 'run', '--package', 'api-gateway', '--no-sync', 'pytest', "
+        "'gateway/tests/test_subscriptions_routing.py', '-q', '--tb=short'], env=env))",
+    ],
     "social-webhooks": [
         sys.executable,
         "-c",
@@ -218,6 +225,11 @@ def select_checks(paths):
             "gateway/gateway_app/routes/user_max.py",
         }:
             selected.add("gateway-perimeter")
+        elif p in {
+            "gateway/gateway_app/routes/subscriptions.py",
+            "gateway/tests/test_subscriptions_routing.py",
+        }:
+            selected.add("gateway-subscriptions")
         elif p.startswith("tg_bot/"):
             selected.add("tg-bot")
         elif p.startswith(("services/plans-service/", "services/workouts-service/")):

@@ -39,19 +39,32 @@ async def _get_link_or_404(db: AsyncSession, link_id: int) -> CoachAthleteLink:
     return link
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 async def _has_paid_period_for_pair(db: AsyncSession, *, coach_id: str, athlete_id: str) -> bool:
-    """Verify at least one confirmed paid coaching period exists for (coach_id, athlete_id)."""
-    ent_stmt = (
+    """Verify review eligibility for (coach_id, athlete_id).
+
+    - Transactional providers (provider != 'off_platform'): eligible immediately after >= 1 paid period.
+    - Off-platform links (provider == 'off_platform'): eligible after >= MIN_OFF_PLATFORM_REVIEW_DAYS active days.
+    """
+    paid_ent_stmt = (
         select(CoachingEntitlement.id)
         .where(
             CoachingEntitlement.coach_id == coach_id,
             CoachingEntitlement.athlete_id == athlete_id,
+            CoachingEntitlement.provider != "off_platform",
             CoachingEntitlement.status.in_(PAID_ENTITLEMENT_STATUSES),
             CoachingEntitlement.current_period_start.is_not(None),
         )
         .limit(1)
     )
-    if (await db.execute(ent_stmt)).scalar_one_or_none() is not None:
+    if (await db.execute(paid_ent_stmt)).scalar_one_or_none() is not None:
         return True
 
     legacy_stmt = (
@@ -63,7 +76,36 @@ async def _has_paid_period_for_pair(db: AsyncSession, *, coach_id: str, athlete_
         )
         .limit(1)
     )
-    return (await db.execute(legacy_stmt)).scalar_one_or_none() is not None
+    if (await db.execute(legacy_stmt)).scalar_one_or_none() is not None:
+        return True
+
+    off_platform_stmt = (
+        select(CoachingEntitlement, CoachAthleteLink)
+        .join(CoachAthleteLink, CoachAthleteLink.id == CoachingEntitlement.link_id)
+        .where(
+            CoachingEntitlement.coach_id == coach_id,
+            CoachingEntitlement.athlete_id == athlete_id,
+            CoachingEntitlement.provider == "off_platform",
+            CoachingEntitlement.status.in_(PAID_ENTITLEMENT_STATUSES),
+            CoachingEntitlement.current_period_start.is_not(None),
+        )
+    )
+    rows = (await db.execute(off_platform_stmt)).all()
+    if not rows:
+        return False
+
+    now = _utcnow()
+    total_active_seconds = 0.0
+    for ent, link in rows:
+        start_dt = _as_utc(getattr(link, "activated_at", None)) or _as_utc(ent.current_period_start)
+        if start_dt is None:
+            continue
+        end_dt = _as_utc(link.ended_at) if link.status == "ended" and link.ended_at is not None else now
+        if end_dt > start_dt:
+            total_active_seconds += (end_dt - start_dt).total_seconds()
+
+    min_days = max(0, int(settings.MIN_OFF_PLATFORM_REVIEW_DAYS))
+    return total_active_seconds >= (min_days * 86400)
 
 
 async def _record_rating_sync_state(db: AsyncSession, coach_id: str, now: datetime) -> CoachRatingSyncState:

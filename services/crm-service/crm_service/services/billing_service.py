@@ -396,6 +396,12 @@ async def create_checkout_session_for_link(
             detail="Only the athlete can start subscription checkout",
         )
 
+    if (getattr(link, "settlement_mode", None) or "off_platform") == "off_platform":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Checkout session is not available for off-platform coaching links",
+        )
+
     if link.status != CoachAthleteStatus.accepted.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -481,7 +487,7 @@ async def cancel_active_subscriptions_for_link(
                     adapter.cancel_subscription,
                     external_subscription_id=ent.external_subscription_id,
                 )
-            elif ent.provider != "manual":
+            elif ent.provider not in {"manual", "off_platform"}:
                 logger.warning(
                     "billing_cancel_subscription_no_adapter",
                     link_id=link_id,

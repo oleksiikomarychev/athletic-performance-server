@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..dependencies import get_db
 from ..models import UnitSystem, UserAvatar, UserCoachingProfile, UserProfile, UserSettings
+from ..services.subscription_service import purge_user_subscriptions
 
 router = APIRouter(prefix="/internal/users", tags=["internal"])
 
@@ -72,6 +73,7 @@ async def purge_user(
     settings_obj.notifications_enabled = True
 
     await db.execute(delete(UserCoachingProfile).where(UserCoachingProfile.user_id == user_id))
+    await purge_user_subscriptions(db, user_id, now=now)
 
     await db.commit()
 

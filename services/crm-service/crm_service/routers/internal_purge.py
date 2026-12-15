@@ -20,6 +20,7 @@ from ..models import (
     CoachRatingSyncState,
     CoachReview,
 )
+from ..services.billing_service import cancel_active_subscriptions_for_link
 
 router = APIRouter(prefix="/internal/users", tags=["internal"])
 
@@ -41,6 +42,15 @@ async def purge_user(
 
     tombstone = _deleted_user_id(user_id)
     now = datetime.now(UTC)
+
+    active_links_res = await db.execute(
+        select(CoachAthleteLink).where(
+            (CoachAthleteLink.coach_id == user_id) | (CoachAthleteLink.athlete_id == user_id),
+            CoachAthleteLink.status == "active",
+        )
+    )
+    for active_link in active_links_res.scalars().all():
+        await cancel_active_subscriptions_for_link(db, link_id=active_link.id, now=now)
 
     affected_link_ids = select(CoachAthleteLink.id).where(
         (CoachAthleteLink.coach_id == user_id) | (CoachAthleteLink.athlete_id == user_id)

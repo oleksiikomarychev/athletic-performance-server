@@ -131,6 +131,30 @@ class _FakeAdapter:
         return None
 
 
+@pytest.fixture(autouse=True)
+def _mock_crm_subscription_entitlements():
+    from crm_service.services.subscription_client import SubscriptionEntitlementSnapshot, clear_subscription_cache
+
+    clear_subscription_cache()
+
+    async def _fake_snapshot(user_id: str, **_kwargs):
+        return SubscriptionEntitlementSnapshot(
+            user_id=user_id,
+            coach_plan="free",
+            max_active_athletes=3,
+            ai_plan="free",
+            has_unlimited_ai=False,
+        )
+
+    with (
+        patch("crm_service.services.subscription_client.get_user_entitlement_snapshot", side_effect=_fake_snapshot),
+        patch("crm_service.services.analytics_service.get_user_entitlement_snapshot", side_effect=_fake_snapshot),
+        patch("crm_service.services.coach_planning_service.get_user_entitlement_snapshot", side_effect=_fake_snapshot),
+    ):
+        yield
+        clear_subscription_cache()
+
+
 # --- 1. READY: PostgreSQL required ---
 
 
@@ -290,7 +314,7 @@ async def test_relationships_state_machine_and_cardinality(db_session: AsyncSess
             )
             assert resp.status_code == 409
 
-        # Coach with enabled coaching but billing_ready=False (no payout account) -> 409
+        # Freemium off_platform (DEC-20261215): coach with enabled coaching and no Stripe payout account CAN receive requests
         with patch.object(
             relationships_service,
             "_fetch_coach_profile",
@@ -299,10 +323,16 @@ async def test_relationships_state_machine_and_cardinality(db_session: AsyncSess
             resp = await client.post(
                 "/crm/relationships/",
                 headers={"X-User-Id": "ath-1"},
-                json={"coach_id": "coach-1"},
+                json={"coach_id": "coach-free"},
             )
-            assert resp.status_code == 409
-            assert "payout" in resp.json()["detail"].lower()
+            assert resp.status_code == 200
+            assert resp.json()["settlement_mode"] == "off_platform"
+            free_link_id = resp.json()["id"]
+            # Clean up free link so subsequent assertions on total links for coach-1 stay isolated
+            free_link = await db_session.get(CoachAthleteLink, free_link_id)
+            if free_link is not None:
+                await db_session.delete(free_link)
+                await db_session.commit()
 
         # accounts-service down -> 502 and no link created
         with patch.object(
@@ -374,7 +404,18 @@ async def test_relationships_state_machine_and_cardinality(db_session: AsyncSess
         assert r_acc.json()["status"] == "accepted"
         assert r_acc.json()["accepted_at"] is not None
 
-        # Coach cannot manually activate -> 403
+        # Athlete cannot manually activate -> 403; coach cannot manually activate platform_managed links -> 403
+        assert (
+            await client.patch(
+                f"/crm/relationships/{link_id}/status",
+                headers={"X-User-Id": "ath-1"},
+                json={"status": "active"},
+            )
+        ).status_code == 403
+        link_for_pm = await db_session.get(CoachAthleteLink, link_id)
+        assert link_for_pm is not None
+        link_for_pm.settlement_mode = "platform_managed"
+        await db_session.commit()
         assert (
             await client.patch(
                 f"/crm/relationships/{link_id}/status",
@@ -482,6 +523,12 @@ async def test_entitlements_lifecycle_events_and_access(db_session: AsyncSession
         ).status_code == 403
 
         # Athlete starts checkout with fake adapter -> pending entitlement, link stays accepted
+        # Legacy/Phase-2 Stripe checkout is only allowed on platform_managed links.
+        link_obj = await db_session.get(CoachAthleteLink, link_id)
+        assert link_obj is not None
+        link_obj.settlement_mode = "platform_managed"
+        await db_session.commit()
+
         with (
             patch.object(
                 billing_service,
@@ -773,11 +820,25 @@ async def test_agent_tools_respect_crm_access(db_session: AsyncSession):
         kwargs["transport"] = transport
         return orig_client(*args, **kwargs)
 
+    from crm_service.services.subscription_client import SubscriptionEntitlementSnapshot
+
+    coach_ai_snap = SubscriptionEntitlementSnapshot(
+        user_id="coach-ai",
+        coach_plan="free",
+        max_active_athletes=3,
+        ai_plan="free",
+        has_unlimited_ai=False,
+    )
+
     with (
         patch("agent_service.services.coach_athlete_analysis.httpx.AsyncClient", side_effect=_patched_client),
         patch("agent_service.services.coach_portfolio_analysis.httpx.AsyncClient", side_effect=_patched_client),
         patch("agent_service.services.coach_athlete_analysis.settings.CRM_SERVICE_URL", "http://crm.test"),
         patch("agent_service.services.coach_portfolio_analysis.settings.CRM_SERVICE_URL", "http://crm.test"),
+        patch(
+            "crm_service.services.analytics_service.get_user_entitlement_snapshot",
+            new=AsyncMock(return_value=coach_ai_snap),
+        ),
     ):
         hist_tool = analyze_athlete_history_tool("coach-ai")
         res_hist = await hist_tool.handler({"athlete_id": "ath-ai", "days": 30})
@@ -868,16 +929,18 @@ async def test_reviews_paid_period_editable_and_durable_rating_sync(db_session: 
         async def fake_push(*, coach_id, average_rating, review_count):
             pushed.append({"coach_id": coach_id, "avg": average_rating, "count": review_count})
 
-        with patch.object(reviews_service, "_push_rating_to_accounts", side_effect=fake_push):
-            # Internal trigger requires X-Internal-Secret
-            with patch.object(reviews_service.settings, "INTERNAL_GATEWAY_SECRET", "sync-secret"):
-                assert (await client.post("/internal/reviews/sync-pending")).status_code == 403
-                r_sync = await client.post(
-                    "/internal/reviews/sync-pending",
-                    headers={"X-Internal-Secret": "sync-secret"},
-                )
-                assert r_sync.status_code == 200
-                assert r_sync.json() == {"synced": 1, "failed": 0}
+        # Internal trigger requires X-Internal-Secret
+        with (
+            patch.object(reviews_service, "_push_rating_to_accounts", side_effect=fake_push),
+            patch.object(reviews_service.settings, "INTERNAL_GATEWAY_SECRET", "sync-secret"),
+        ):
+            assert (await client.post("/internal/reviews/sync-pending")).status_code == 403
+            r_sync = await client.post(
+                "/internal/reviews/sync-pending",
+                headers={"X-Internal-Secret": "sync-secret"},
+            )
+            assert r_sync.status_code == 200
+            assert r_sync.json() == {"synced": 1, "failed": 0}
 
         await db_session.refresh(sync_state)
         assert sync_state.pending_sync is False
@@ -911,6 +974,7 @@ async def test_ending_active_link_cancels_provider_subscription_and_preserves_re
     db_session: AsyncSession,
 ):
     import stripe
+
     from crm_service.services import reviews_service
 
     transport = httpx.ASGITransport(app=crm_app)

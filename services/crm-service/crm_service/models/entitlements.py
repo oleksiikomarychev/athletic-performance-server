@@ -55,7 +55,10 @@ class CoachingEntitlement(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
 
     __table_args__ = (
-        CheckConstraint("amount_minor > 0", name="ck_coaching_entitlements_amount_positive"),
+        CheckConstraint(
+            "(provider = 'off_platform' AND amount_minor >= 0) OR amount_minor > 0",
+            name="ck_coaching_entitlements_amount_positive",
+        ),
         CheckConstraint(
             "status IN ('pending', 'active', 'grace_period', 'canceled_at_period_end', 'expired', 'revoked')",
             name="ck_coaching_entitlements_status",

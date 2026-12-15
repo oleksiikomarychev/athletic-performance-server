@@ -34,6 +34,7 @@ class CoachingProfileResponse(BaseModel):
     rate_plan: CoachingRatePlan | None = None
     rate_currency: str = "USD"
     billing_ready: bool = False
+    share_url: str | None = None
     average_rating: float | None = None
     review_count: int = 0
     stripe_connect_account_id: str | None = None
@@ -52,6 +53,7 @@ class PublicCoachingProfileResponse(BaseModel):
     rate_plan: CoachingRatePlan | None = None
     rate_currency: str = "USD"
     billing_ready: bool = False
+    share_url: str | None = None
     average_rating: float | None = None
     review_count: int = 0
     created_at: datetime
@@ -159,6 +161,7 @@ class CoachCatalogItem(BaseModel):
     rate_amount_minor: int
     rate_currency: str = "USD"
     billing_ready: bool = False
+    share_url: str | None = None
     average_rating: float | None = None
     review_count: int = 0
     last_active_at: datetime | None = None
@@ -222,6 +225,41 @@ class CoachingRatingUpdate(BaseModel):
 
     average_rating: float | None = Field(default=None, ge=0.0, le=5.0)
     review_count: int | None = Field(default=None, ge=0)
+
+
+class AiLimitsResponse(BaseModel):
+    """Monthly AI quota limits per feature."""
+
+    chat_messages_per_month: int
+    plan_generations_per_month: int
+    mass_edits_per_month: int
+    avatars_per_month: int
+
+
+class UserAppSubscriptionResponse(BaseModel):
+    """Single platform IAP subscription tier record."""
+
+    product_tier: str
+    provider: str
+    status: str
+    is_currently_active: bool
+    current_period_start: datetime | None = None
+    current_period_end: datetime | None = None
+    grace_period_expires_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class EntitlementSnapshotResponse(BaseModel):
+    """Effective platform entitlements and quotas for a user."""
+
+    user_id: str
+    coach_plan: str  # free | coach_pro
+    max_active_athletes: int | None  # 3 for free, None for unlimited
+    ai_plan: str  # free | ai_subscribe | coach_pro
+    has_unlimited_ai: bool
+    free_ai_limits: AiLimitsResponse
+    paid_ai_fair_use_limits: AiLimitsResponse
+    subscriptions: list[UserAppSubscriptionResponse] = Field(default_factory=list)
 
 
 ProfileResponse.model_rebuild()

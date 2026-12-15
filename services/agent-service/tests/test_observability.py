@@ -7,6 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from opentelemetry.sdk.trace.export import SpanExporter
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 from agent_service.celery_app import (
     _finish_celery_task_trace,
     _inject_otel_into_celery_headers,
@@ -31,11 +37,6 @@ from agent_service.services.event_dispatcher import EventDispatcher
 from agent_service.services.llm_wrapper import generate_structured_output
 from agent_service.services.tool_agent import ToolSpec
 from agent_service.tasks.plan_tasks import _run_async
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from opentelemetry.sdk.trace.export import SpanExporter
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 
 class _FakeToolAwareChatModel(BaseChatModel):
@@ -121,9 +122,11 @@ def test_observability_fail_open_when_exporter_raises():
     with patch("agent_service.observability.get_settings", return_value=cfg):
         client = configure_observability(settings=cfg, span_exporter=_BrokenExporter(), force_reinit=True)
         assert client is not None
-        with observe_span("resilient-op", input={"msg": "hi"}) as obs:
-            with propagate_trace_attributes(user_id="user-1", session_id="sess-1", tags=["feature:test"]):
-                obs.update(output="still works")
+        with (
+            observe_span("resilient-op", input={"msg": "hi"}) as obs,
+            propagate_trace_attributes(user_id="user-1", session_id="sess-1", tags=["feature:test"]),
+        ):
+            obs.update(output="still works")
         client.flush()
 
 
@@ -184,8 +187,22 @@ async def test_ws_chat_turn_with_tool_agent_creates_nested_trace():
     websocket = MagicMock()
     websocket.send_json = AsyncMock()
 
+    from agent_service.services.quota_service import AgentEntitlementSnapshot
+
+    entitlement_snap = AgentEntitlementSnapshot(
+        user_id="user-abc",
+        ai_plan="ai_subscribe",
+        has_unlimited_ai=True,
+        free_ai_limits={},
+        paid_ai_fair_use_limits={"chat_messages_per_month": 1000},
+    )
+
     with (
         patch("agent_service.observability.get_settings", return_value=cfg),
+        patch(
+            "agent_service.services.quota_service.fetch_entitlement_snapshot",
+            new=AsyncMock(return_value=entitlement_snap),
+        ),
         patch("agent_service.services.tool_agent.get_chat_llm", return_value=fake_llm),
         patch.object(
             dispatcher.plain_chat_handler.screen_tools_builder,
@@ -252,14 +269,14 @@ async def test_structured_output_error_recorded_on_span():
     with (
         patch("agent_service.observability.get_settings", return_value=cfg),
         patch("agent_service.services.llm_wrapper.get_chat_llm", return_value=bad_llm),
+        pytest.raises(Exception),
     ):
-        with pytest.raises(Exception):
-            await generate_structured_output(
-                prompt="Generate JSON",
-                response_schema={"type": "object", "required": ["a"]},
-                provider="gemini",
-                model="gemini-2.5-flash-lite",
-            )
+        await generate_structured_output(
+            prompt="Generate JSON",
+            response_schema={"type": "object", "required": ["a"]},
+            provider="gemini",
+            model="gemini-2.5-flash-lite",
+        )
 
     flush_observability()
     spans = exporter.get_finished_spans()
@@ -311,9 +328,11 @@ def test_celery_otel_propagation_and_backward_compatibility():
     with patch("agent_service.observability.get_settings", return_value=cfg):
         # 1. Producer creates span and injects headers into Celery message
         headers: dict[str, Any] = {}
-        with observe_span("http-plan-generation-enqueue", as_type="span", input={"goals": ["strength"]}):
-            with propagate_trace_attributes(user_id="user-77"):
-                _inject_otel_into_celery_headers(headers=headers)
+        with (
+            observe_span("http-plan-generation-enqueue", as_type="span", input={"goals": ["strength"]}),
+            propagate_trace_attributes(user_id="user-77"),
+        ):
+            _inject_otel_into_celery_headers(headers=headers)
 
         assert "otel_carrier" in headers
         assert "traceparent" in headers["otel_carrier"]

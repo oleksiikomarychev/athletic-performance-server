@@ -99,6 +99,86 @@ class BillingProviderAdapter(Protocol):
     def cancel_subscription(self, *, external_subscription_id: str) -> None: ...
 
 
+class SettlementLedgerHook(Protocol):
+    """Extension hook for Phase 2 CoachPayoutLedger (no-op in Phase 1 off_platform)."""
+
+    async def on_entitlement_activated(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None: ...
+
+    async def on_entitlement_renewed(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None: ...
+
+    async def on_entitlement_revoked(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None: ...
+
+
+class NoOpLedgerHook:
+    """Default Phase 1 no-op ledger hook."""
+
+    async def on_entitlement_activated(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None:
+        return None
+
+    async def on_entitlement_renewed(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None:
+        return None
+
+    async def on_entitlement_revoked(
+        self,
+        db: AsyncSession,
+        entitlement: CoachingEntitlement,
+        *,
+        event_id: str | None = None,
+    ) -> None:
+        return None
+
+
+_settlement_ledger_hook: SettlementLedgerHook = NoOpLedgerHook()
+
+
+def get_settlement_ledger_hook() -> SettlementLedgerHook:
+    return _settlement_ledger_hook
+
+
+def set_settlement_ledger_hook(hook: SettlementLedgerHook | None) -> None:
+    global _settlement_ledger_hook
+    _settlement_ledger_hook = hook if hook is not None else NoOpLedgerHook()
+
+
+def _is_entitlement_currently_active(ent: CoachingEntitlement, current: datetime) -> bool:
+    if ent.status not in ENTITLED_STATUSES:
+        return False
+    eff_end = _effective_entitlement_end(ent)
+    if ent.provider == "off_platform" and ent.status == "active" and eff_end is None:
+        return True
+    return eff_end is not None and eff_end > current
+
+
 async def has_active_entitlement_for_link(
     db: AsyncSession,
     link_id: int,
@@ -119,8 +199,7 @@ async def has_active_entitlement_for_link(
     ent: CoachingEntitlement | None = (await db.execute(stmt)).scalar_one_or_none()
     if ent is None:
         return False
-    eff_end = _effective_entitlement_end(ent)
-    return eff_end is not None and eff_end > current
+    return _is_entitlement_currently_active(ent, current)
 
 
 async def get_latest_entitlement_for_link(db: AsyncSession, link_id: int) -> CoachingEntitlement | None:
@@ -155,6 +234,7 @@ async def get_subscription_status_for_link(
             "active": False,
             "status": None,
             "provider": None,
+            "settlement_mode": getattr(link, "settlement_mode", "off_platform"),
             "current_period_start": None,
             "current_period_end": None,
             "valid_until": None,
@@ -165,16 +245,12 @@ async def get_subscription_status_for_link(
         }
 
     eff_end = _effective_entitlement_end(ent)
-    is_active = (
-        link.status == CoachAthleteStatus.active.value
-        and ent.status in ENTITLED_STATUSES
-        and eff_end is not None
-        and eff_end > now
-    )
+    is_active = link.status == CoachAthleteStatus.active.value and _is_entitlement_currently_active(ent, now)
     return {
         "active": is_active,
         "status": ent.status,
         "provider": ent.provider,
+        "settlement_mode": getattr(link, "settlement_mode", "off_platform"),
         "current_period_start": ent.current_period_start,
         "current_period_end": ent.current_period_end,
         "valid_until": eff_end,
@@ -278,24 +354,25 @@ async def process_billing_event(
             await db.commit()
             return BillingEventResult(status="ignored_out_of_order", entitlement_id=ent.id, link_id=link.id)
 
-    if event.event_type in (BillingDomainEventType.payment_succeeded, BillingDomainEventType.subscription_renewed):
-        if (ent is not None and ent.status == "revoked") or link.status in TERMINAL_LINK_STATUSES:
-            audit = BillingProviderEvent(
-                provider=event.provider,
-                external_event_id=event.external_event_id,
-                event_type=event.event_type.value,
-                entitlement_id=ent.id if ent else None,
-                status="ignored_out_of_order",
-                occurred_at=occurred_at,
-                processed_at=now,
-            )
-            db.add(audit)
-            await db.commit()
-            return BillingEventResult(
-                status="ignored_out_of_order",
-                entitlement_id=ent.id if ent else None,
-                link_id=link.id,
-            )
+    if event.event_type in (BillingDomainEventType.payment_succeeded, BillingDomainEventType.subscription_renewed) and (
+        (ent is not None and ent.status == "revoked") or link.status in TERMINAL_LINK_STATUSES
+    ):
+        audit = BillingProviderEvent(
+            provider=event.provider,
+            external_event_id=event.external_event_id,
+            event_type=event.event_type.value,
+            entitlement_id=ent.id if ent else None,
+            status="ignored_out_of_order",
+            occurred_at=occurred_at,
+            processed_at=now,
+        )
+        db.add(audit)
+        await db.commit()
+        return BillingEventResult(
+            status="ignored_out_of_order",
+            entitlement_id=ent.id if ent else None,
+            link_id=link.id,
+        )
 
     # 3. Ensure entitlement row exists for activation/renewal events
     currency = (event.currency or (ent.currency if ent else None) or "USD").upper()
@@ -353,6 +430,7 @@ async def process_billing_event(
         if link.status == CoachAthleteStatus.accepted.value:
             old_status = link.status
             link.status = CoachAthleteStatus.active.value
+            link.activated_at = link.activated_at or now
             link.expires_at = None
             _log_coach_athlete_event(
                 db=db,
@@ -362,6 +440,7 @@ async def process_billing_event(
                 payload={"from_status": old_status, "to_status": link.status, "provider": event.provider},
             )
             just_activated = True
+        await get_settlement_ledger_hook().on_entitlement_activated(db, ent, event_id=event.external_event_id)
 
     elif event.event_type == BillingDomainEventType.subscription_renewed:
         existing_end = _as_utc(ent.current_period_end)
@@ -380,6 +459,7 @@ async def process_billing_event(
         if link.status == CoachAthleteStatus.accepted.value:
             old_status = link.status
             link.status = CoachAthleteStatus.active.value
+            link.activated_at = link.activated_at or now
             link.expires_at = None
             _log_coach_athlete_event(
                 db=db,
@@ -389,6 +469,7 @@ async def process_billing_event(
                 payload={"from_status": old_status, "to_status": link.status, "provider": event.provider},
             )
             just_activated = True
+        await get_settlement_ledger_hook().on_entitlement_renewed(db, ent, event_id=event.external_event_id)
 
     elif event.event_type == BillingDomainEventType.cancel_scheduled:
         if ent.status in ("active", "grace_period"):
@@ -418,6 +499,7 @@ async def process_billing_event(
                 event_type="status_changed",
                 payload={"from_status": old_status, "to_status": link.status, "ended_reason": link.ended_reason},
             )
+        await get_settlement_ledger_hook().on_entitlement_revoked(db, ent, event_id=event.external_event_id)
 
     elif event.event_type == BillingDomainEventType.payment_revoked:
         ent.status = "revoked"
@@ -436,6 +518,7 @@ async def process_billing_event(
                 event_type="status_changed",
                 payload={"from_status": old_status, "to_status": link.status, "ended_reason": link.ended_reason},
             )
+        await get_settlement_ledger_hook().on_entitlement_revoked(db, ent, event_id=event.external_event_id)
 
     audit = BillingProviderEvent(
         provider=event.provider,
