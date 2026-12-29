@@ -290,10 +290,17 @@ async def test_grpc_routes_ignore_spoofed_x_user_id(auth_as_user_a, monkeypatch:
         )
         assert r_unauth.status_code == 401
 
-    # Also test exercises_definitions_router directly (mounted after exercises_core_router in main.py).
+    # Also verify exercises_definitions_router (HTTP proxy) ignores spoofed X-User-Id and rejects unauth.
     from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
 
     from gateway_app.routes.exercises import exercises_definitions_router
+
+    async def _fake_exercises_proxy(request, target_url, headers, **_kwargs):
+        captured_uids.append(headers.get("X-User-Id"))
+        return JSONResponse(status_code=200, content={"id": 1, "name": "Bench"})
+
+    monkeypatch.setattr(gateway_main, "_proxy_request", _fake_exercises_proxy)
 
     ex_app = FastAPI()
     ex_app.add_middleware(gateway_main.FirebaseAuthMiddleware)

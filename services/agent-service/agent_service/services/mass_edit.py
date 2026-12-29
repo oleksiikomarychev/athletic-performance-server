@@ -1,3 +1,5 @@
+import asyncio
+import re
 from typing import Any, Literal
 
 import httpx
@@ -201,17 +203,204 @@ async def generate_mass_edit_command(prompt: str, desired_mode: Literal["preview
     return command
 
 
-async def fetch_exercise_definitions() -> str:
+_MASS_EDIT_CORE_LIMIT = 500
+_MASS_EDIT_SEARCH_LIMIT = 15
+_MASS_EDIT_MAX_SEARCH_TOKENS = 5
+_MASS_EDIT_MAX_EXERCISES = 250
+
+_PROMPT_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9-]{4,}")
+_PROMPT_STOPWORDS = frozenset(
+    {
+        # English command/common words
+        "replace",
+        "change",
+        "swap",
+        "with",
+        "from",
+        "into",
+        "this",
+        "that",
+        "these",
+        "those",
+        "workout",
+        "workouts",
+        "exercise",
+        "exercises",
+        "plan",
+        "plans",
+        "increase",
+        "decrease",
+        "reduce",
+        "lower",
+        "raise",
+        "sets",
+        "reps",
+        "volume",
+        "intensity",
+        "weight",
+        "effort",
+        "future",
+        "next",
+        "week",
+        "weeks",
+        "days",
+        "every",
+        "only",
+        "please",
+        "make",
+        "more",
+        "less",
+        # Russian / Ukrainian common command words
+        "замени",
+        "заменить",
+        "поменяй",
+        "поменять",
+        "заміни",
+        "замінити",
+        "увеличь",
+        "увеличить",
+        "уменьши",
+        "уменьшить",
+        "збільш",
+        "збільшити",
+        "зменш",
+        "зменшити",
+        "добавь",
+        "добавить",
+        "додай",
+        "додати",
+        "удали",
+        "удалить",
+        "видали",
+        "видалити",
+        "тренировка",
+        "тренировки",
+        "тренировок",
+        "тренування",
+        "упражнение",
+        "упражнения",
+        "вправа",
+        "вправи",
+        "подходы",
+        "подходов",
+        "підходи",
+        "підходів",
+        "повторения",
+        "повторений",
+        "повторення",
+        "интенсивность",
+        "інтенсивність",
+        "объем",
+        "объём",
+        "обсяг",
+        "план",
+        "плане",
+        "плані",
+        "будущих",
+        "майбутніх",
+    }
+)
+
+
+def _extract_search_tokens(prompt: str | None) -> list[str]:
+    if not prompt or not prompt.strip():
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in _PROMPT_TOKEN_RE.findall(prompt):
+        cleaned = raw.strip("-")
+        if len(cleaned) < 4 or cleaned.isdigit():
+            continue
+        low = cleaned.lower()
+        if low in _PROMPT_STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        tokens.append(cleaned)
+        if len(tokens) >= _MASS_EDIT_MAX_SEARCH_TOKENS:
+            break
+    return tokens
+
+
+def _format_exercise_context_line(item: dict[str, Any]) -> str:
+    name = str(item.get("name") or "Unknown")
+    name_i18n = item.get("name_i18n")
+    uk_name = name_i18n.get("uk") if isinstance(name_i18n, dict) else None
+    uk_part = f" [{uk_name.strip()}]" if isinstance(uk_name, str) and uk_name.strip() else ""
+    meta_parts = [f"ID: {item.get('id')}"]
+    muscle_group = item.get("muscle_group")
+    if isinstance(muscle_group, str) and muscle_group.strip():
+        meta_parts.append(muscle_group.strip())
+    equipment = item.get("equipment")
+    if isinstance(equipment, str) and equipment.strip():
+        meta_parts.append(equipment.strip())
+    return f"- {name}{uk_part} ({', '.join(meta_parts)})"
+
+
+async def fetch_exercise_definitions(prompt: str | None = None) -> str:
     base_url = settings.exercises_service_url
+    url = f"{base_url.rstrip('/')}/exercises/definitions/"
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-            url = f"{base_url.rstrip('/')}/exercises/definitions/"
-            resp = await client.get(url)
-            resp.raise_for_status()
-            defs = resp.json()
-            lines = []
-            for item in defs:
-                lines.append(f"- {item.get('name')} (ID: {item.get('id')})")
+            core_resp = await client.get(
+                url,
+                params={
+                    "catalog_tier": "core",
+                    "limit": _MASS_EDIT_CORE_LIMIT,
+                    "include_instructions": "false",
+                },
+            )
+            core_resp.raise_for_status()
+            core_defs = core_resp.json()
+            if not isinstance(core_defs, list):
+                core_defs = []
+
+            merged: list[dict[str, Any]] = []
+            seen_ids: set[Any] = set()
+            for item in core_defs:
+                if not isinstance(item, dict):
+                    continue
+                ex_id = item.get("id")
+                if ex_id is not None and ex_id in seen_ids:
+                    continue
+                if ex_id is not None:
+                    seen_ids.add(ex_id)
+                merged.append(item)
+
+            search_tokens = _extract_search_tokens(prompt)
+            if search_tokens:
+
+                async def _search_token(token: str) -> list[dict[str, Any]]:
+                    resp = await client.get(
+                        url,
+                        params={
+                            "search": token,
+                            "limit": _MASS_EDIT_SEARCH_LIMIT,
+                            "include_instructions": "false",
+                        },
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    return payload if isinstance(payload, list) else []
+
+                search_results = await asyncio.gather(
+                    *[_search_token(tok) for tok in search_tokens],
+                    return_exceptions=True,
+                )
+                for res in search_results:
+                    if isinstance(res, Exception):
+                        logger.warning("Targeted exercise search failed during mass_edit", error=str(res))
+                        continue
+                    for item in res:
+                        if not isinstance(item, dict):
+                            continue
+                        ex_id = item.get("id")
+                        if ex_id is not None and ex_id in seen_ids:
+                            continue
+                        if ex_id is not None:
+                            seen_ids.add(ex_id)
+                        merged.append(item)
+
+            lines = [_format_exercise_context_line(item) for item in merged[:_MASS_EDIT_MAX_EXERCISES]]
             return "\n".join(lines)
     except (httpx.RequestError, httpx.HTTPStatusError, ValueError, TypeError):
         logger.warning("Failed to fetch exercise definitions context", exc_info=True)
@@ -219,7 +408,7 @@ async def fetch_exercise_definitions() -> str:
 
 
 async def generate_applied_mass_edit_command(prompt: str, desired_mode: Literal["preview", "apply"]) -> dict[str, Any]:
-    exercises_context = await fetch_exercise_definitions()
+    exercises_context = await fetch_exercise_definitions(prompt)
     context_str = ""
     if exercises_context:
         context_str = f"\nAvailable Exercises (Use these IDs):\n{exercises_context}\n"
@@ -542,7 +731,7 @@ def create_applied_plan_mass_edit_tool(user_id: str) -> ToolSpec:
                 "minLength": 1,
                 "maxLength": 4000,
                 "description": (
-                    "Natural language instructions for editing the plan (e.g., " "'Replace squat with leg press')"
+                    "Natural language instructions for editing the plan (e.g., 'Replace squat with leg press')"
                 ),
             },
         },
@@ -562,10 +751,7 @@ def create_applied_plan_mass_edit_tool(user_id: str) -> ToolSpec:
             mode: Literal["preview", "apply"] = "preview"
         else:
             mode_str = str(raw_mode).lower()
-            if mode_str not in ("preview", "apply"):
-                mode = "preview"
-            else:
-                mode = mode_str  # type: ignore[assignment]
+            mode = "preview" if mode_str not in ("preview", "apply") else mode_str  # type: ignore[assignment]
 
         raw_instructions = args.get("instructions")
         if not isinstance(raw_instructions, str) or not raw_instructions.strip():
@@ -650,7 +836,7 @@ def create_applied_plan_schedule_shift_tool(user_id: str) -> ToolSpec:
             "from_date": {
                 "type": "string",
                 "description": (
-                    "ISO-дата (YYYY-MM-DD или полная дата-время), начиная с которой нужно " "менять расписание."
+                    "ISO-дата (YYYY-MM-DD или полная дата-время), начиная с которой нужно менять расписание."
                 ),
             },
             "to_date": {
@@ -662,9 +848,7 @@ def create_applied_plan_schedule_shift_tool(user_id: str) -> ToolSpec:
             "days": {
                 "type": "integer",
                 "default": 0,
-                "description": (
-                    "На сколько дней сдвинуть расписание (для режима 'shift'). " "Может быть отрицательным."
-                ),
+                "description": ("На сколько дней сдвинуть расписание (для режима 'shift'). Может быть отрицательным."),
             },
             "new_rest_days": {
                 "type": "integer",
@@ -692,7 +876,7 @@ def create_applied_plan_schedule_shift_tool(user_id: str) -> ToolSpec:
                 "type": "array",
                 "items": {"type": "integer", "minimum": 1},
                 "description": (
-                    "Список порядковых номеров (1-based) тренировок, после " "которых нужно добавить день отдыха."
+                    "Список порядковых номеров (1-based) тренировок, после которых нужно добавить день отдыха."
                 ),
             },
             "add_rest_days_amount": {
@@ -782,10 +966,7 @@ def create_applied_plan_schedule_shift_tool(user_id: str) -> ToolSpec:
             mode: Literal["preview", "apply"] = "preview"
         else:
             mode_str = str(raw_mode).lower()
-            if mode_str not in ("preview", "apply"):
-                mode = "preview"
-            else:
-                mode = mode_str  # type: ignore[assignment]
+            mode = "preview" if mode_str not in ("preview", "apply") else mode_str  # type: ignore[assignment]
 
         logger.info(
             "applied_schedule_shift_tool_invocation",
@@ -912,11 +1093,20 @@ def create_exercise_lookup_tool(
 
         base_url = settings.exercises_service_url
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                url = f"{base_url.rstrip('/')}/exercises/definitions"
-                resp = await client.get(url)
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                url = f"{base_url.rstrip('/')}/exercises/definitions/"
+                resp = await client.get(
+                    url,
+                    params={
+                        "search": query,
+                        "limit": max(limit, 20),
+                        "include_instructions": "false",
+                    },
+                )
                 resp.raise_for_status()
                 defs = resp.json()
+                if not isinstance(defs, list):
+                    defs = []
         except (  # pragma: no cover - best-effort lookup
             httpx.RequestError,
             httpx.HTTPStatusError,
@@ -927,19 +1117,38 @@ def create_exercise_lookup_tool(
             return {"items": results[:limit]}
 
         q_lower = query.lower()
+        existing_ids = {r.get("exercise_definition_id") for r in results}
+        direct_matches: list[dict[str, Any]] = []
+        fallback_matches: list[dict[str, Any]] = []
         for item in defs:
+            if not isinstance(item, dict):
+                continue
+            ex_id = item.get("id")
+            if ex_id in existing_ids:
+                continue
             name = str(item.get("name") or "")
             norm = name.lower()
-            if q_lower in norm or q_lower == norm:
-                results.append(
-                    {
-                        "exercise_definition_id": item.get("id"),
-                        "name": name,
-                        "normalized_name": norm,
-                        "aliases": [],
-                        "in_current_plan": False,
-                    }
-                )
+            raw_aliases = item.get("aliases") or []
+            aliases = [str(a) for a in raw_aliases if a]
+            name_i18n = item.get("name_i18n")
+            i18n_vals = (
+                [str(v).lower() for v in name_i18n.values() if isinstance(v, str)]
+                if isinstance(name_i18n, dict)
+                else []
+            )
+            entry = {
+                "exercise_definition_id": ex_id,
+                "name": name,
+                "normalized_name": norm,
+                "aliases": aliases,
+                "in_current_plan": False,
+            }
+            if q_lower in norm or any(q_lower in v for v in i18n_vals) or any(q_lower in a.lower() for a in aliases):
+                direct_matches.append(entry)
+            else:
+                fallback_matches.append(entry)
+
+        results.extend(direct_matches or fallback_matches)
 
         return {"items": results[:limit]}
 

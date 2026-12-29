@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Authenticated WebSocket connection with Firebase UID normalization
-The messaging service WebSocket endpoint `/messaging/ws` SHALL authenticate incoming connections using a verified Firebase ID token (`?token=...`) validated with `audience=FIREBASE_PROJECT_ID` and matching `aud`/`iss` claims (failing closed when `FIREBASE_PROJECT_ID` is unset) or a trusted internal gateway header pair (`X-Internal-Secret` + `X-User-Id`), SHALL reject unauthenticated, unverified, or foreign-project connections with close code `4401` when `WS_ALLOW_UNVERIFIED_USER_ID` is false (default), and SHALL normalize any authenticated Firebase UID or UUID through `firebase_uid_to_uuid()` consistently with REST endpoints.
+The `/messaging/ws` endpoint SHALL authenticate connections via a verified Firebase ID token (`?token=...`, checking `audience=FIREBASE_PROJECT_ID`, `aud`/`iss`, and failing closed when unset) or trusted internal headers (`X-Internal-Secret` + `X-User-Id`). Unauthenticated or foreign-project connections SHALL close with code `4401` when `WS_ALLOW_UNVERIFIED_USER_ID` is false (default), and authenticated UIDs SHALL be normalized via `firebase_uid_to_uuid()`.
 
 #### Scenario: Reject unverified user_id query parameter by default
 - **GIVEN** `WS_ALLOW_UNVERIFIED_USER_ID` is `false` (default)

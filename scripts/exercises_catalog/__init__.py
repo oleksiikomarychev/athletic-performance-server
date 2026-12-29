@@ -1,0 +1,21 @@
+"""Offline pipeline for preparing, enriching, validating, and seeding the exercises catalog."""
+
+from .taxonomy import (
+    CANONICAL_CORE_FIELDS,
+    CANONICAL_EQUIPMENT,
+    CATEGORY_TARGET_TO_MUSCLE_GROUP,
+    DEFAULT_ATTRIBUTION,
+    DEFAULT_EXTERNAL_SOURCE,
+    EQUIPMENT_MAP,
+    SECONDARY_MUSCLE_MAP,
+)
+
+__all__ = [
+    "CANONICAL_CORE_FIELDS",
+    "CANONICAL_EQUIPMENT",
+    "CATEGORY_TARGET_TO_MUSCLE_GROUP",
+    "DEFAULT_ATTRIBUTION",
+    "DEFAULT_EXTERNAL_SOURCE",
+    "EQUIPMENT_MAP",
+    "SECONDARY_MUSCLE_MAP",
+]

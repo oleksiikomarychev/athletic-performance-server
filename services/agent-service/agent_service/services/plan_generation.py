@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -44,7 +45,7 @@ def _parse_int_tolerant(value: Any) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(round(value))
+        return round(value)
     if isinstance(value, str):
         s = value.strip().lower()
 
@@ -53,7 +54,7 @@ def _parse_int_tolerant(value: Any) -> int | None:
             a = int(m.group(1))
             b = int(m.group(2))
             try:
-                return int(round((a + b) / 2))
+                return round((a + b) / 2)
             except Exception:
                 return a
 
@@ -108,18 +109,16 @@ def _load_rpe_table() -> dict[str, dict[str, int]]:
                         if not isinstance(mapping, dict):
                             continue
                         normalized_intensity = (
-                            str(int(round(intensity_key)))
-                            if isinstance(intensity_key, int | float)
-                            else str(intensity_key)
+                            str(round(intensity_key)) if isinstance(intensity_key, int | float) else str(intensity_key)
                         )
                         normalized_mapping: dict[str, int] = {}
                         for effort_key, reps_value in mapping.items():
                             if not isinstance(reps_value, int | float):
                                 continue
                             normalized_effort = (
-                                str(int(round(effort_key))) if isinstance(effort_key, int | float) else str(effort_key)
+                                str(round(effort_key)) if isinstance(effort_key, int | float) else str(effort_key)
                             )
-                            normalized_mapping[normalized_effort] = int(round(reps_value))
+                            normalized_mapping[normalized_effort] = round(reps_value)
                         if normalized_mapping:
                             table_http[normalized_intensity] = normalized_mapping
                     if table_http:
@@ -203,7 +202,7 @@ try:
 except (TypeError, ValueError):
     _EXERCISES_CACHE_TTL_SECONDS = 1800
 
-_EXERCISES_CACHE: dict[str, Any] = {"data": None, "expires_at": 0.0}
+_EXERCISES_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 _EXERCISES_CACHE_LOCK = asyncio.Lock()
 
 _SETTINGS = Settings()
@@ -261,7 +260,7 @@ async def _acquire_genai_rate_limit(model_name: str) -> None:
             if len(history) < _GENAI_RATE_LIMIT_PER_MINUTE:
                 history.append(now)
                 if waited:
-                    wait_ms = int(round((time.monotonic() - wait_started) * 1000))
+                    wait_ms = round((time.monotonic() - wait_started) * 1000)
                     with observe_span(
                         "genai-rate-limit-wait",
                         as_type="span",
@@ -724,63 +723,70 @@ def _is_staged_headers_enabled() -> bool:
 
 
 async def _get_available_exercises(settings: Settings, user_data: UserDataInput | None = None) -> list[dict[str, Any]]:
+    raw_equipment = user_data.available_equipment if user_data else None
+    equipment_list = sorted({str(e).strip().lower() for e in (raw_equipment or []) if str(e).strip()})
+    cache_key: tuple[str, ...] = tuple(equipment_list)
+
     with observe_span(
         "fetch-available-exercises",
         as_type="retriever",
-        input={"equipment": (user_data.available_equipment if user_data else None)},
+        input={"equipment": equipment_list or None},
     ) as span:
         now = time.time()
         async with _EXERCISES_CACHE_LOCK:
-            cached = _EXERCISES_CACHE.get("data")
-            expires_at = _EXERCISES_CACHE.get("expires_at", 0.0)
-            if cached is not None and expires_at > now:
+            entry = _EXERCISES_CACHE.get(cache_key)
+            if entry is not None and entry.get("expires_at", 0.0) > now:
+                cached = entry["data"]
                 span.update(output={"count": len(cached), "cache_hit": True})
                 return cached  # type: ignore[return-value]
 
         base_url = settings.exercises_service_url.rstrip("/")
         logger = logging.getLogger(__name__)
-        url = f"{base_url}/exercises/definitions?limit=500"
+        url = f"{base_url}/exercises/definitions/"
+        params: dict[str, Any] = {
+            "catalog_tier": "core",
+            "limit": 500,
+            "include_instructions": "false",
+        }
+        if equipment_list:
+            params["equipment"] = ",".join(equipment_list)
 
         try:
             import httpx
 
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-                if user_data and user_data.available_equipment:
-                    equipment_params = [f"equipment={equipment}" for equipment in user_data.available_equipment[:5]]
-                    if equipment_params:
-                        url = f"{base_url}/exercises/definitions?limit=200&{'&'.join(equipment_params)}"
-                    else:
-                        url = f"{base_url}/exercises/definitions?limit=200"
-
-                resp = await client.get(url)
+                resp = await client.get(url, params=params)
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
             logger.error(
-                "available_exercises_fetch_failed",
-                url=url,
-                error=str(exc),
+                "available_exercises_fetch_failed url=%s error=%s",
+                url,
+                exc,
             )
             raise RuntimeError("Failed to fetch available exercises") from exc
 
         if not isinstance(data, list):
             logger.error(
-                "available_exercises_unexpected_payload",
-                url=url,
-                payload_type=type(data).__name__,
+                "available_exercises_unexpected_payload url=%s payload_type=%s",
+                url,
+                type(data).__name__,
             )
             raise RuntimeError("Exercises service returned unexpected payload type")
 
         sanitized: list[dict[str, Any]] = [item for item in data if isinstance(item, dict)]
 
         async with _EXERCISES_CACHE_LOCK:
-            _EXERCISES_CACHE["data"] = sanitized
-            _EXERCISES_CACHE["expires_at"] = time.time() + _EXERCISES_CACHE_TTL_SECONDS
+            _EXERCISES_CACHE[cache_key] = {
+                "data": sanitized,
+                "expires_at": time.time() + _EXERCISES_CACHE_TTL_SECONDS,
+            }
 
         logger.debug(
-            "available_exercises_fetched",
-            count=len(sanitized),
-            ttl_seconds=_EXERCISES_CACHE_TTL_SECONDS,
+            "available_exercises_fetched count=%d equipment=%s ttl_seconds=%d",
+            len(sanitized),
+            cache_key,
+            _EXERCISES_CACHE_TTL_SECONDS,
         )
         span.update(output={"count": len(sanitized), "cache_hit": False})
         return sanitized
@@ -1693,10 +1699,8 @@ def _sanitize_outline_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     continue
                 val = item.get("value")
                 if value_parser is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         val = value_parser(val)
-                    except Exception:
-                        pass
                 out[key_str] = val
         return out
 

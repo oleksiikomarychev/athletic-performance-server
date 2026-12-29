@@ -6,17 +6,29 @@ from copy import deepcopy
 from typing import Any
 
 import httpx
-from backend_common.workout_sets import integer_change, validate_sets
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend_common.workout_sets import integer_change, validate_sets
 
 from ..config import settings
 from ..models.calendar import AppliedCalendarPlan, AppliedPlanWorkout
 from ..models.macro import PlanMacro
 from ..schemas.macro import MacroRule
 from .macro_set_calculation import MissingWeightSettings, calculate_set, table_rows
+
+_EXERCISES_SERVER_FILTER_KEYS = (
+    "movement_type",
+    "region",
+    "muscle_group",
+    "equipment",
+    "equipment_detail",
+    "catalog_tier",
+)
+_EXERCISES_PAGE_SIZE = 500
+_EXERCISES_MAX_PAGES = 20
 
 
 def ordered_sets(sets):
@@ -186,22 +198,38 @@ class MacroEngine:
         cache_key = json.dumps(selector, sort_keys=True)
         if cache_key in self.selector_ids:
             return self.selector_ids[cache_key]
-        filters = {k: {str(v).casefold() for v in vs} for k, vs in selector["value"].items() if vs}
+        raw_values = selector.get("value") or {}
+        filters = {k: {str(v).casefold() for v in vs} for k, vs in raw_values.items() if vs}
+        server_params: dict[str, str] = {}
+        for key in _EXERCISES_SERVER_FILTER_KEYS:
+            raw_vals = raw_values.get(key)
+            if raw_vals:
+                cleaned = [str(v).strip() for v in raw_vals if str(v).strip()]
+                if cleaned:
+                    server_params[key] = ",".join(cleaned)
         result = set()
         offset = 0
-        while True:
+        for _ in range(_EXERCISES_MAX_PAGES):
+            params: dict[str, Any] = {
+                "offset": offset,
+                "limit": _EXERCISES_PAGE_SIZE,
+                "include_instructions": "false",
+                **server_params,
+            }
             page = await self._get(
-                f"{settings.EXERCISES_SERVICE_URL}/exercises/definitions/", {"offset": offset, "limit": 50}
+                f"{settings.EXERCISES_SERVICE_URL}/exercises/definitions/",
+                params,
             )
             if not isinstance(page, list) or any(not isinstance(item, dict) or "id" not in item for item in page):
                 raise HTTPException(502, "Некорректный ответ каталога упражнений")
             result.update(
                 item["id"] for item in page if all(str(item.get(k, "")).casefold() in vs for k, vs in filters.items())
             )
-            if len(page) < 50:
-                self.selector_ids[cache_key] = result
-                return result
+            if len(page) < _EXERCISES_PAGE_SIZE:
+                break
             offset += len(page)
+        self.selector_ids[cache_key] = result
+        return result
 
     async def _session(self, wid):
         if wid not in self.history:
@@ -339,16 +367,16 @@ class MacroEngine:
 
         def add(before, after, changes, alternatives=None):
             patches.append(
-                dict(
-                    workout_id=wid,
-                    exercise_id=eid,
-                    instance_id=inst["id"],
-                    set_id=(before or after)["id"],
-                    before=before,
-                    after=after,
-                    changes=changes,
-                    alternatives=alternatives or [],
-                )
+                {
+                    "workout_id": wid,
+                    "exercise_id": eid,
+                    "instance_id": inst["id"],
+                    "set_id": (before or after)["id"],
+                    "before": before,
+                    "after": after,
+                    "changes": changes,
+                    "alternatives": alternatives or [],
+                }
             )
 
         if action["type"] == "Adjust_Sets":
@@ -463,48 +491,48 @@ class MacroEngine:
                                     if changes:
                                         self.rule_keys.setdefault((wid, inst["id"]), set()).add(rule_key)
                     preview.append(
-                        dict(
-                            macro_id=macro.id,
-                            name=macro.name,
-                            priority=macro.priority,
-                            is_active=True,
-                            duration=rule["duration"],
-                            target_workouts=targets,
-                            matched_workouts=matched,
-                            patches=patches,
-                            plan_changes=plan_changes,
-                        )
+                        {
+                            "macro_id": macro.id,
+                            "name": macro.name,
+                            "priority": macro.priority,
+                            "is_active": True,
+                            "duration": rule["duration"],
+                            "target_workouts": targets,
+                            "matched_workouts": matched,
+                            "patches": patches,
+                            "plan_changes": plan_changes,
+                        }
                     )
                 except (ValidationError, ValueError, TypeError, KeyError) as exc:
                     raise HTTPException(422, f"Макрос {macro.id}: {exc}") from exc
         if self.missing_weights:
-            return dict(
-                applied_plan_id=applied_plan_id,
-                preview=[],
-                effects=[],
-                needs_weight_settings=sorted(self.missing_weights),
-                observation_workout_id=observations[-1] if observations else None,
-            )
+            return {
+                "applied_plan_id": applied_plan_id,
+                "preview": [],
+                "effects": [],
+                "needs_weight_settings": sorted(self.missing_weights),
+                "observation_workout_id": observations[-1] if observations else None,
+            }
         effects = []
         for (wid, iid), after in self.working_sets.items():
             inst = next(i for i in self.workouts[wid]["exercise_instances"] if i["id"] == iid)
             if after != inst["sets"]:
                 effects.append(
-                    dict(
-                        workout_id=wid,
-                        instance_id=iid,
-                        exercise_id=inst["exercise_list_id"],
-                        before=inst["sets"],
-                        after=after,
-                        rule_keys=sorted(self.rule_keys.get((wid, iid), [])),
-                    )
+                    {
+                        "workout_id": wid,
+                        "instance_id": iid,
+                        "exercise_id": inst["exercise_list_id"],
+                        "before": inst["sets"],
+                        "after": after,
+                        "rule_keys": sorted(self.rule_keys.get((wid, iid), [])),
+                    }
                 )
-        return dict(
-            applied_plan_id=applied_plan_id,
-            calendar_plan_id=plan.calendar_plan_id,
-            macros_evaluated=len(macros),
-            actions_applied=0,
-            preview=preview,
-            effects=effects,
-            observation_workout_id=observations[-1] if observations else None,
-        )
+        return {
+            "applied_plan_id": applied_plan_id,
+            "calendar_plan_id": plan.calendar_plan_id,
+            "macros_evaluated": len(macros),
+            "actions_applied": 0,
+            "preview": preview,
+            "effects": effects,
+            "observation_workout_id": observations[-1] if observations else None,
+        }
