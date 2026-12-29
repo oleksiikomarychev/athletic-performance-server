@@ -48,12 +48,32 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(gate.select_checks({p}), (expected, []))
 
     def test_known_exercises_area_selects_exercises(self):
-        for p in (
-            "services/exercises-service/alembic/versions/8dcae771c7a8_remove_image_url.py",
-            "scripts/test_exercises_contracts.py",
+        for p, expected in (
+            ("services/exercises-service/alembic/versions/8dcae771c7a8_remove_image_url.py", ["exercises"]),
+            ("scripts/test_exercises_contracts.py", ["exercises"]),
+            ("openspec/specs/exercise-catalog/spec.md", ["exercises", "gateway-perimeter"]),
+            ("openspec/specs/exercise-media-serving/spec.md", ["exercises", "gateway-perimeter"]),
+            ("gateway/gateway_app/routes/exercises.py", ["gateway-perimeter"]),
+            ("gateway/tests/test_exercises_routing.py", ["gateway-perimeter"]),
+            ("gateway/gateway_app/main.py", ["gateway-perimeter", "plan-contracts", "rpe"]),
+            ("scripts/exercises_catalog/validate_catalog_artifact.py", ["exercises-catalog-pipeline"]),
+            ("scripts/tests/test_exercises_catalog_pipeline.py", ["exercises-catalog-pipeline"]),
+            ("analytics/clickhouse/init/05_raw_exercises.sql", ["clickhouse-ddl"]),
+            ("analytics/clickhouse/init/10_analytics_views.sql", ["clickhouse-ddl"]),
+            ("analytics/clickhouse/init/11_refresh_views.sql", ["clickhouse-ddl"]),
+            ("analytics/clickhouse/migrations/2026_12_24_expand_exercise_list.sql", ["clickhouse-ddl"]),
+            ("scripts/tests/test_clickhouse_exercises_ddl.py", ["clickhouse-ddl"]),
+            ("services/user-max-service/user_max_service/services/exercise_service.py", ["user-max"]),
+            ("services/user-max-service/tests/test_exercise_catalog_scaling.py", ["user-max"]),
         ):
             with self.subTest(p=p):
-                self.assertEqual(gate.select_checks({p}), (["exercises"], []))
+                self.assertEqual(gate.select_checks({p}), (expected, []))
+
+    def test_gateway_perimeter_includes_exercises_routing_and_workflow_targets_unittest_modules(self):
+        self.assertIn("gateway/tests/test_exercises_routing.py", " ".join(gate.COMMANDS["gateway-perimeter"]))
+        self.assertIn("scripts.tests.test_check_changed", gate.COMMANDS["workflow"])
+        self.assertIn("scripts.tests.test_hooks", gate.COMMANDS["workflow"])
+        self.assertNotIn("discover", gate.COMMANDS["workflow"])
 
     def test_known_nginx_area_selects_nginx_edge(self):
         for p, expected in (

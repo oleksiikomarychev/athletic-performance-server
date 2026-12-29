@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS analytics.dim_exercises
     root_exercise_id  Nullable(Int32),
     target_muscles    Nullable(String),
     synergist_muscles Nullable(String),
+    external_source   Nullable(String),
+    external_id       Nullable(String),
+    equipment_detail  Nullable(String),
+    catalog_tier      LowCardinality(Nullable(String)),
     _version          UInt64
 )
 ENGINE = ReplacingMergeTree(_version)

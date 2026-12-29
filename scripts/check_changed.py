@@ -9,7 +9,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {
-    "workflow": [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
+    "workflow": [
+        sys.executable,
+        "-m",
+        "unittest",
+        "scripts.tests.test_check_changed",
+        "scripts.tests.test_hooks",
+        "-v",
+    ],
+    "exercises-catalog-pipeline": [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; env = dict(os.environ, "
+        "DATABASE_URL='sqlite+aiosqlite:///:memory:', "
+        "EXERCISES_DATABASE_URL='sqlite+aiosqlite:///:memory:'); "
+        "sys.exit(subprocess.call(['uv', 'run', '--no-sync', 'pytest', "
+        "'scripts/tests/test_exercises_catalog_pipeline.py', '-q', '--tb=short'], env=env))",
+    ],
+    "clickhouse-ddl": [
+        "uv",
+        "run",
+        "--no-sync",
+        "pytest",
+        "scripts/tests/test_clickhouse_exercises_ddl.py",
+        "-q",
+        "--tb=short",
+    ],
     "plan-contracts": [sys.executable, "scripts/test_plan_contracts.py"],
     "coaching-contracts": [sys.executable, "scripts/test_coaching_contracts.py"],
     "rpe": [sys.executable, "scripts/test_rpe_contracts.py"],
@@ -63,7 +88,8 @@ COMMANDS = {
         "-c",
         "import os, subprocess, sys; env = dict(os.environ, PYTHONPATH='gateway/proto_gen:gateway'); "
         "sys.exit(subprocess.call(['uv', 'run', '--package', 'api-gateway', '--no-sync', 'pytest', "
-        "'gateway/tests/test_perimeter_security.py', '-q', '--tb=short'], env=env))",
+        "'gateway/tests/test_perimeter_security.py', 'gateway/tests/test_exercises_routing.py', "
+        "'-q', '--tb=short'], env=env))",
     ],
     "gateway-subscriptions": [
         sys.executable,
@@ -148,7 +174,18 @@ def needs_specs(paths):
 def select_checks(paths):
     selected, unknown = set(), []
     for p in sorted(paths):
-        if p in {".pre-commit-config.yaml", "scripts/check_changed.py"} or p.startswith("scripts/tests/"):
+        if p == "scripts/tests/test_exercises_catalog_pipeline.py" or p.startswith("scripts/exercises_catalog/"):
+            selected.add("exercises-catalog-pipeline")
+        elif p in {
+            "scripts/tests/test_clickhouse_exercises_ddl.py",
+            "analytics/clickhouse/init/05_raw_exercises.sql",
+            "analytics/clickhouse/init/10_analytics_views.sql",
+            "analytics/clickhouse/init/11_refresh_views.sql",
+            "analytics/clickhouse/migrations/2026_12_24_expand_exercise_list.sql",
+            "analytics/debezium/connectors/exercises-connector.json",
+        }:
+            selected.add("clickhouse-ddl")
+        elif p in {".pre-commit-config.yaml", "scripts/check_changed.py"} or p.startswith("scripts/tests/"):
             selected.add("workflow")
         elif p in {"scripts/test_plan_contracts.py", "tests/integration/test_plan_operation_pipeline.py"}:
             selected.add("plan-contracts")
@@ -193,6 +230,8 @@ def select_checks(paths):
             for cap in ("coaching-relationships", "coaching-entitlements", "coach-reputation-and-reviews")
         ):
             selected.add("coaching-contracts")
+        elif any(f"/specs/{cap}/" in p for cap in ("exercise-catalog", "exercise-media-serving")):
+            selected.update(("exercises", "gateway-perimeter"))
         elif "/specs/change-verification/" in p or p == "openspec/config.yaml":
             selected.add("workflow")
         elif p.endswith((".md", ".rst")):
@@ -218,6 +257,7 @@ def select_checks(paths):
         elif p in {
             "gateway/gateway_app/security.py",
             "gateway/tests/test_perimeter_security.py",
+            "gateway/tests/test_exercises_routing.py",
             "gateway/gateway_app/routes/account.py",
             "gateway/gateway_app/routes/exercises.py",
             "gateway/gateway_app/routes/sessions.py",
@@ -252,6 +292,8 @@ def select_checks(paths):
         elif p in {
             "services/user-max-service/Dockerfile",
             "services/user-max-service/user_max_service/services/analysis_service.py",
+            "services/user-max-service/user_max_service/services/exercise_service.py",
+            "services/user-max-service/tests/test_exercise_catalog_scaling.py",
         }:
             selected.add("user-max")
         elif p in {"gateway/gateway_app/routes/plans.py", "gateway/gateway_app/routes/workouts.py"}:
@@ -263,6 +305,8 @@ def select_checks(paths):
             "gateway/gateway_app/main.py",
         }:
             selected.update(("plan-contracts", "rpe"))
+            if p == "gateway/gateway_app/main.py":
+                selected.add("gateway-perimeter")
         elif p.startswith(RUNTIME_ROOTS) or p.startswith("docker-compose") or p.endswith("requirements.txt"):
             unknown.append(p)
     return sorted(selected), unknown

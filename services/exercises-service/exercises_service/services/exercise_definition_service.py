@@ -103,33 +103,70 @@ class ExerciseDefinitionService:
         muscle_groups: list[str] | None = None,
         equipment_types: list[str] | None = None,
         search: str | None = None,
-    ) -> list[schemas.ExerciseListResponse]:
+        equipment_details: list[str] | None = None,
+        movement_types: list[str] | None = None,
+        regions: list[str] | None = None,
+        catalog_tiers: list[str] | None = None,
+        include_instructions: bool = False,
+    ) -> list[schemas.ExerciseListSummaryResponse] | list[schemas.ExerciseListResponse]:
         """List exercise definitions with Redis caching for repeated queries."""
+        response_model: type[schemas.ExerciseListSummaryResponse] | type[schemas.ExerciseListResponse] = (
+            schemas.ExerciseListResponse if include_instructions else schemas.ExerciseListSummaryResponse
+        )
+
         if ids is not None:
             if ids and len(ids) > 1000:
                 ids_tuple = tuple(await asyncio.to_thread(sorted, ids))
             else:
                 ids_tuple = tuple(sorted(ids)) if ids else None
 
-            cache_key = exercise_definitions_list_key(ids_tuple)
+            has_extra_filters = bool(
+                muscle_groups
+                or equipment_types
+                or equipment_details
+                or movement_types
+                or regions
+                or catalog_tiers
+                or (search and search.strip())
+            )
 
-            if self._cache_available and not muscle_groups and not equipment_types and not search:
+            cache_key: str | None = None
+            if self._cache_available and self.redis_client is not None and not has_extra_filters:
+                version = await self.redis_client.get_catalog_version()
+                cache_key = exercise_definitions_list_key(
+                    ids_tuple,
+                    version=version,
+                    include_instructions=include_instructions,
+                )
                 cached = await self._get_from_cache(cache_key)
                 if cached is not _CACHE_MISS and isinstance(cached, list):
-                    return [schemas.ExerciseListResponse.model_validate(item) for item in cached]
+                    try:
+                        return [response_model.model_validate(item) for item in cached]
+                    except Exception:
+                        EXERCISE_CACHE_ERRORS_TOTAL.inc()
 
             definitions = await self.repository.list_exercise_definitions(
-                self.db, ids, limit, offset, muscle_groups, equipment_types, search
+                self.db,
+                ids=ids,
+                limit=limit,
+                offset=offset,
+                muscle_groups=muscle_groups,
+                equipment_types=equipment_types,
+                search=search,
+                equipment_details=equipment_details,
+                movement_types=movement_types,
+                regions=regions,
+                catalog_tiers=catalog_tiers,
+                include_instructions=include_instructions,
             )
-            responses = [schemas.ExerciseListResponse.model_validate(defn) for defn in definitions]
+            responses = [response_model.model_validate(defn) for defn in definitions]
 
             if (
-                self._cache_available
+                cache_key is not None
+                and self._cache_available
                 and self.redis_client
                 and self.redis_client.client is not None
-                and not muscle_groups
-                and not equipment_types
-                and not search
+                and not has_extra_filters
             ):
                 try:
                     pipe = self.redis_client.client.pipeline()
@@ -142,34 +179,77 @@ class ExerciseDefinitionService:
             return responses
 
         # Query without explicit ID list
+        effective_limit = limit if limit is not None else 50
         if self._cache_available and self.redis_client is not None:
-            cached_list = await self.redis_client.get_smart_exercise_list(
-                muscle_groups, equipment_types, limit or 50, offset
-            )
-            if cached_list:
+            try:
+                cached_list = await self.redis_client.get_smart_exercise_list(
+                    muscle_groups=muscle_groups,
+                    equipment_types=equipment_types,
+                    limit=effective_limit,
+                    offset=offset,
+                    equipment_details=equipment_details,
+                    movement_types=movement_types,
+                    regions=regions,
+                    catalog_tiers=catalog_tiers,
+                    search=search,
+                    include_instructions=include_instructions,
+                )
+            except Exception:
+                EXERCISE_CACHE_ERRORS_TOTAL.inc()
+                cached_list = None
+
+            if cached_list is not None:
                 EXERCISE_CACHE_HITS_TOTAL.inc()
                 try:
-                    return [schemas.ExerciseListResponse.model_validate(item) for item in cached_list]
+                    return [response_model.model_validate(item) for item in cached_list]
                 except Exception:
                     EXERCISE_CACHE_ERRORS_TOTAL.inc()
 
         EXERCISE_CACHE_MISSES_TOTAL.inc()
         definitions = await self.repository.list_exercise_definitions(
-            self.db, ids, limit, offset, muscle_groups, equipment_types, search
+            self.db,
+            ids=None,
+            limit=limit,
+            offset=offset,
+            muscle_groups=muscle_groups,
+            equipment_types=equipment_types,
+            search=search,
+            equipment_details=equipment_details,
+            movement_types=movement_types,
+            regions=regions,
+            catalog_tiers=catalog_tiers,
+            include_instructions=include_instructions,
         )
-        responses = [schemas.ExerciseListResponse.model_validate(defn) for defn in definitions]
+        responses = [response_model.model_validate(defn) for defn in definitions]
 
         if self._cache_available and self.redis_client is not None:
             try:
                 await self.redis_client.set_smart_exercise_list(
                     [item.model_dump(mode="json") for item in responses],
-                    muscle_groups,
-                    equipment_types,
-                    limit or 50,
-                    offset,
+                    muscle_groups=muscle_groups,
+                    equipment_types=equipment_types,
+                    limit=effective_limit,
+                    offset=offset,
+                    equipment_details=equipment_details,
+                    movement_types=movement_types,
+                    regions=regions,
+                    catalog_tiers=catalog_tiers,
+                    search=search,
+                    include_instructions=include_instructions,
                 )
             except Exception:
-                filters_hash = generate_filters_hash(muscle_groups, equipment_types, limit, offset)
+                filters_hash = generate_filters_hash(
+                    muscle_groups,
+                    equipment_types,
+                    effective_limit,
+                    offset,
+                    equipment_details=equipment_details,
+                    movement_types=movement_types,
+                    regions=regions,
+                    catalog_tiers=catalog_tiers,
+                    search=search,
+                    include_instructions=include_instructions,
+                )
                 self.logger.warning("Failed to set smart cache", filters_hash=filters_hash, exc_info=True)
 
         return responses
@@ -177,7 +257,11 @@ class ExerciseDefinitionService:
     async def get_definition(self, exercise_list_id: int) -> schemas.ExerciseListResponse | None:
         """Get a single exercise definition by ID with cache lookup."""
         if self._cache_available and self.redis_client is not None:
-            cached_data = await self.redis_client.get_exercise_from_smart_cache(exercise_list_id)
+            try:
+                cached_data = await self.redis_client.get_exercise_from_smart_cache(exercise_list_id)
+            except Exception:
+                EXERCISE_CACHE_ERRORS_TOTAL.inc()
+                cached_data = None
             if cached_data:
                 EXERCISE_CACHE_HITS_TOTAL.inc()
                 try:
@@ -213,13 +297,17 @@ class ExerciseDefinitionService:
 
             created = await self.repository.create_exercise_definition(self.db, exercise.model_dump())
             await self.db.commit()
-            if self._cache_available and self.redis_client is not None:
-                await self.redis_client.invalidate_exercise_cache()
-            return schemas.ExerciseListResponse.model_validate(created)
         except Exception as e:
             await self.db.rollback()
             self.logger.error("Failed to create exercise definition", name=exercise.name, error=str(e), exc_info=True)
             raise
+
+        if self._cache_available and self.redis_client is not None:
+            try:
+                await self.redis_client.invalidate_exercise_cache()
+            except Exception:
+                self.logger.warning("Failed to invalidate cache after create", name=exercise.name, exc_info=True)
+        return schemas.ExerciseListResponse.model_validate(created)
 
     async def update_definition(
         self, exercise_list_id: int, exercise_update: schemas.ExerciseListCreate
@@ -232,13 +320,17 @@ class ExerciseDefinitionService:
                 exercise_update.model_dump(),
             )
             await self.db.commit()
-            if self._cache_available and self.redis_client is not None:
-                await self.redis_client.invalidate_exercise_cache(definition_ids=[exercise_list_id])
-            return schemas.ExerciseListResponse.model_validate(updated)
         except Exception as e:
             await self.db.rollback()
             self.logger.error("Failed to update exercise definition", id=exercise_list_id, error=str(e), exc_info=True)
             raise
+
+        if self._cache_available and self.redis_client is not None:
+            try:
+                await self.redis_client.invalidate_exercise_cache(definition_ids=[exercise_list_id])
+            except Exception:
+                self.logger.warning("Failed to invalidate cache after update", id=exercise_list_id, exc_info=True)
+        return schemas.ExerciseListResponse.model_validate(updated)
 
     async def batch_upsert_definitions(
         self, exercises: list[schemas.ExerciseListCreate], batch_size: int = 1000
@@ -257,40 +349,50 @@ class ExerciseDefinitionService:
                 all_definition_ids.extend([item.id for item in result if item.id])
 
             await self.db.commit()
-
-            if self._cache_available and self.redis_client is not None:
-                affected_keys: list[str] = []
-
-                if all_definition_ids:
-                    affected_keys.append(exercise_definitions_list_key(None))
-
-                for def_id in all_definition_ids:
-                    affected_keys.append(exercise_definition_key(def_id))
-
-                await self.redis_client.invalidate_exercise_cache(
-                    definition_ids=all_definition_ids,
-                    specific_list_keys=affected_keys,
-                )
-
-            if all_definition_ids:
-                final_results = await self.repository.list_exercise_definitions(self.db, all_definition_ids)
-                return [schemas.ExerciseListResponse.model_validate(item) for item in final_results]
-            return []
-
         except Exception as e:
             await self.db.rollback()
             self.logger.error("Failed to batch upsert exercise definitions", error=str(e), exc_info=True)
             raise
+
+        if self._cache_available and self.redis_client is not None:
+            affected_keys: list[str] = []
+
+            if all_definition_ids:
+                affected_keys.append(exercise_definitions_list_key(None))
+
+            for def_id in all_definition_ids:
+                affected_keys.append(exercise_definition_key(def_id))
+
+            try:
+                await self.redis_client.invalidate_exercise_cache(
+                    definition_ids=all_definition_ids,
+                    specific_list_keys=affected_keys,
+                )
+            except Exception:
+                self.logger.warning("Failed to invalidate cache after batch upsert", exc_info=True)
+
+        if all_definition_ids:
+            final_results = await self.repository.list_exercise_definitions(
+                self.db,
+                all_definition_ids,
+                include_instructions=True,
+            )
+            return [schemas.ExerciseListResponse.model_validate(item) for item in final_results]
+        return []
 
     async def delete_definition(self, exercise_list_id: int) -> bool:
         """Delete an exercise definition and invalidate cache."""
         try:
             result = await self.repository.delete_exercise_definition(self.db, exercise_list_id)
             await self.db.commit()
-            if self._cache_available and self.redis_client is not None:
-                await self.redis_client.invalidate_exercise_cache(definition_ids=[exercise_list_id])
-            return result
         except Exception as e:
             await self.db.rollback()
             self.logger.error("Failed to delete exercise definition", id=exercise_list_id, error=str(e), exc_info=True)
             raise
+
+        if self._cache_available and self.redis_client is not None:
+            try:
+                await self.redis_client.invalidate_exercise_cache(definition_ids=[exercise_list_id])
+            except Exception:
+                self.logger.warning("Failed to invalidate cache after delete", id=exercise_list_id, exc_info=True)
+        return result

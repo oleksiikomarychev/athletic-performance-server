@@ -13,6 +13,13 @@ class Settings(BaseSettings):
     EXERCISES_REDIS_PASSWORD: str | None = None
 
     EXERCISES_MEDIA_DIR: str = "data/exercise_media"
+    EXERCISES_MEDIA_BACKEND: str = "local"  # "local" | "s3"
+    MEDIA_S3_ENDPOINT: str = "http://rustfs:9000"
+    MEDIA_S3_BUCKET: str = "workout-media"
+    MEDIA_S3_PREFIX: str = "exercises"
+    MEDIA_S3_REGION: str = "us-east-1"
+    RUSTFS_ACCESS_KEY: str = "rustfsadmin"
+    RUSTFS_SECRET_KEY: str = "rustfsadminpassword"
     EXERCISES_DATABASE_URL: str = os.getenv(
         "EXERCISES_DATABASE_URL",
         os.getenv("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/exercises_db"),

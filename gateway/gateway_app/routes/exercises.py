@@ -2,14 +2,9 @@ from __future__ import annotations
 
 import logging
 
-import exercises_pb2 as exercises_pb2
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from gateway_app import main as gateway_main  # type: ignore
-from gateway_app.grpc_clients import (
-    create_user_context,
-    grpc_client_manager,
-)
 from gateway_app.security import get_authenticated_uid, validate_proxy_path
 
 logger = logging.getLogger(__name__)
@@ -19,76 +14,50 @@ exercises_definitions_router = APIRouter(prefix="/api/v1/exercises/definitions")
 exercises_instances_router = APIRouter(prefix="/api/v1/exercises/instances")
 
 
+@exercises_definitions_router.get("", include_in_schema=False)
 @exercises_definitions_router.get("/")
 async def get_exercise_definitions(
     request: Request,
-    ids: str | None = Query(None),
-    user_id: str = Depends(get_authenticated_uid),
-):
-    """Get exercise definitions by IDs using gRPC."""
-    if ids:
-        # Parse IDs from comma-separated string
-        id_list = [int(id_str.strip()) for id_str in ids.split(",") if id_str.strip().isdigit()]
+    _user_id: str = Depends(get_authenticated_uid),
+) -> Response:
+    """Proxy exercise definition list and batch ID lookups over HTTP."""
+    target_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/"
+    headers = gateway_main._forward_headers(request)
+    return await gateway_main._proxy_request(request, target_url, headers)
 
-        stub = await grpc_client_manager.get_exercises_stub()
 
-        request = exercises_pb2.GetExerciseDefinitionsRequest(
-            ids=id_list,
-            user_context=create_user_context(user_id),
-        )
+@exercises_definitions_router.api_route("/{exercise_id}/media/image", methods=["GET", "HEAD"])
+async def get_exercise_definition_media_image(
+    exercise_id: int,
+    request: Request,
+) -> Response:
+    """Publicly proxy exercise preview image from exercises-service."""
+    target_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/{exercise_id}/media/image"
+    headers = gateway_main._forward_headers(request)
+    return await gateway_main._proxy_request(request, target_url, headers)
 
-        response = await stub.GetExerciseDefinitions(request)
 
-        # Convert proto responses to dict format compatible with existing API
-        definitions = []
-        for d in response.definitions:
-            definitions.append(
-                {
-                    "id": d.id,
-                    "name": d.name,
-                    "muscle_group": d.muscle_group,
-                    "equipment": d.equipment,
-                    "description": d.description,
-                    "image_url": d.media_image,
-                    "gif_url": d.media_gif,
-                }
-            )
-
-        return definitions
-    else:
-        # Fall back to HTTP proxy for non-ID-based queries
-        target_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/"
-        headers = gateway_main._forward_headers(request)
-        return await gateway_main._proxy_request(request, target_url, headers)
+@exercises_definitions_router.api_route("/{exercise_id}/media/gif", methods=["GET", "HEAD"])
+async def get_exercise_definition_media_gif(
+    exercise_id: int,
+    request: Request,
+) -> Response:
+    """Publicly proxy exercise animated GIF from exercises-service."""
+    target_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/{exercise_id}/media/gif"
+    headers = gateway_main._forward_headers(request)
+    return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @exercises_definitions_router.get("/{exercise_id}")
 async def get_exercise_definition(
     exercise_id: int,
-    user_id: str = Depends(get_authenticated_uid),
-):
-    """Get a single exercise definition by ID using gRPC."""
-    stub = await grpc_client_manager.get_exercises_stub()
-
-    request = exercises_pb2.GetExerciseRequest(
-        exercise_id=exercise_id,
-        user_context=create_user_context(user_id),
-    )
-
-    response = await stub.GetExercise(request)
-
-    if not response.exercise:
-        raise HTTPException(status_code=404, detail="Exercise definition not found")
-
-    return {
-        "id": response.exercise.id,
-        "name": response.exercise.name,
-        "muscle_group": response.exercise.muscle_group,
-        "equipment": response.exercise.equipment,
-        "description": response.exercise.description,
-        "image_url": response.exercise.media_image,
-        "gif_url": response.exercise.media_gif,
-    }
+    request: Request,
+    _user_id: str = Depends(get_authenticated_uid),
+) -> Response:
+    """Proxy a single exercise definition lookup over HTTP."""
+    target_url = f"{gateway_main.EXERCISES_SERVICE_URL}/exercises/definitions/{exercise_id}"
+    headers = gateway_main._forward_headers(request)
+    return await gateway_main._proxy_request(request, target_url, headers)
 
 
 @exercises_core_router.api_route("{path:path}", methods=["GET"])

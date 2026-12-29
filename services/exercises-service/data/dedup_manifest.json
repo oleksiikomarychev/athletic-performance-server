@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0",
+  "external_source": "exercises-dataset",
+  "dataset_commit": "7455efa",
+  "generated_at": "2026-12-24T18:11:57.771816+00:00",
+  "duplicate_group_count": 8,
+  "dropped_record_count": 8,
+  "duplicates": [
+    {
+      "normalized_key": "barbell seated calf raise",
+      "primary_external_id": "0088",
+      "primary_name": "barbell seated calf raise",
+      "dropped_external_ids": [
+        "1371"
+      ],
+      "dropped_names": [
+        "barbell seated calf raise"
+      ]
+    },
+    {
+      "normalized_key": "barbell sitted alternate leg raise",
+      "primary_external_id": "2799",
+      "primary_name": "barbell sitted alternate leg raise",
+      "dropped_external_ids": [
+        "2800"
+      ],
+      "dropped_names": [
+        "barbell sitted alternate leg raise (female)"
+      ]
+    },
+    {
+      "normalized_key": "ez barbell spider curl",
+      "primary_external_id": "0454",
+      "primary_name": "ez barbell spider curl",
+      "dropped_external_ids": [
+        "1628"
+      ],
+      "dropped_names": [
+        "ez barbell spider curl"
+      ]
+    },
+    {
+      "normalized_key": "lever chest press",
+      "primary_external_id": "0576",
+      "primary_name": "lever chest press",
+      "dropped_external_ids": [
+        "0577"
+      ],
+      "dropped_names": [
+        "lever chest press"
+      ]
+    },
+    {
+      "normalized_key": "push-up (on stability ball)",
+      "primary_external_id": "0655",
+      "primary_name": "push-up (on stability ball)",
+      "dropped_external_ids": [
+        "0656"
+      ],
+      "dropped_names": [
+        "push-up (on stability ball)"
+      ]
+    },
+    {
+      "normalized_key": "self assisted inverse leg curl",
+      "primary_external_id": "0697",
+      "primary_name": "self assisted inverse leg curl",
+      "dropped_external_ids": [
+        "1766"
+      ],
+      "dropped_names": [
+        "self assisted inverse leg curl"
+      ]
+    },
+    {
+      "normalized_key": "smith reverse calf raises",
+      "primary_external_id": "0763",
+      "primary_name": "smith reverse calf raises",
+      "dropped_external_ids": [
+        "1394"
+      ],
+      "dropped_names": [
+        "smith reverse calf raises"
+      ]
+    },
+    {
+      "normalized_key": "twisted leg raise",
+      "primary_external_id": "2802",
+      "primary_name": "twisted leg raise",
+      "dropped_external_ids": [
+        "2801"
+      ],
+      "dropped_names": [
+        "twisted leg raise (female)"
+      ]
+    }
+  ]
+}

@@ -23,6 +23,8 @@ def _get_exercises_base_url() -> str:
 _EX_META_CACHE: list[dict[str, Any]] | None = None
 _EX_META_CACHE_TS: float | None = None
 _EX_META_TTL_SECONDS: float = settings.EX_META_TTL_SECONDS
+_EX_META_PAGE_SIZE: int = 500
+_EX_META_MAX_PAGES: int = 20
 
 _async_client: httpx.AsyncClient | None = None
 
@@ -34,9 +36,7 @@ def get_async_client() -> httpx.AsyncClient:
     return _async_client
 
 
-async def get_exercise_name_by_id_async(
-    exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0
-) -> str:
+async def get_exercise_name_by_id_async(exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0) -> str:
     """Fetch exercise name by ID asynchronously with retries."""
     base_url = _get_exercises_base_url()
     url = f"{base_url}/exercises/definitions/{exercise_id}"
@@ -80,17 +80,14 @@ async def get_exercise_name_by_id_async(
     raise HTTPException(status_code=503, detail="Failed to fetch exercise name after retries")
 
 
-async def get_all_exercises_meta_async(
-    max_retries: int = 3, retry_delay: float = 1.0
-) -> list[dict[str, Any]]:
+async def get_all_exercises_meta_async(max_retries: int = 3, retry_delay: float = 1.0) -> list[dict[str, Any]]:
     """Fetch metadata for all exercises asynchronously with caching."""
     global _EX_META_CACHE, _EX_META_CACHE_TS
     now = time.time()
 
-    if _EX_META_CACHE is not None and _EX_META_CACHE_TS is not None:
-        if now - _EX_META_CACHE_TS < _EX_META_TTL_SECONDS:
-            logger.info("Using cached exercises meta")
-            return _EX_META_CACHE
+    if _EX_META_CACHE is not None and _EX_META_CACHE_TS is not None and now - _EX_META_CACHE_TS < _EX_META_TTL_SECONDS:
+        logger.info("Using cached exercises meta")
+        return _EX_META_CACHE
 
     base_url = _get_exercises_base_url()
     url = f"{base_url}/exercises/definitions/"
@@ -100,16 +97,38 @@ async def get_all_exercises_meta_async(
 
     for attempt in range(max_retries):
         try:
-            response = await client.get(url, timeout=5.0)
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, list):
-                _EX_META_CACHE = data
-                _EX_META_CACHE_TS = now
-                return data
-            _EX_META_CACHE = []
+            collected: list[dict[str, Any]] = []
+            seen_ids: set[Any] = set()
+            offset = 0
+            for _ in range(_EX_META_MAX_PAGES):
+                response = await client.get(
+                    url,
+                    params={
+                        "limit": _EX_META_PAGE_SIZE,
+                        "offset": offset,
+                        "include_instructions": "false",
+                    },
+                    timeout=5.0,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, list):
+                    break
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    ex_id = item.get("id")
+                    if ex_id is not None:
+                        if ex_id in seen_ids:
+                            continue
+                        seen_ids.add(ex_id)
+                    collected.append(item)
+                if len(data) < _EX_META_PAGE_SIZE:
+                    break
+                offset += len(data)
+            _EX_META_CACHE = collected
             _EX_META_CACHE_TS = now
-            return []
+            return collected
         except httpx.HTTPStatusError as e:
             logger.error("HTTP error %s for URL %s", e.response.status_code, url)
             if _EX_META_CACHE is not None:
@@ -157,7 +176,7 @@ async def get_exercise_names_batch_async(exercise_ids: list[int]) -> dict[int, s
     results = await asyncio.gather(*[task for _, task in tasks], return_exceptions=True)
 
     exercise_names: dict[int, str] = {}
-    for (exercise_id, _), result in zip(tasks, results):
+    for (exercise_id, _), result in zip(tasks, results, strict=False):
         if isinstance(result, Exception):
             logger.error("Failed to fetch name for exercise %s: %s", exercise_id, result)
             exercise_names[exercise_id] = "Unknown"
@@ -167,9 +186,7 @@ async def get_exercise_names_batch_async(exercise_ids: list[int]) -> dict[int, s
     return exercise_names
 
 
-def _get_exercise_name_by_id_sync(
-    exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0
-) -> str:
+def _get_exercise_name_by_id_sync(exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0) -> str:
     base_url = _get_exercises_base_url()
     url = f"{base_url}/exercises/definitions/{exercise_id}"
     logger.info("Fetching exercise name from: %s", url)
@@ -211,9 +228,7 @@ def _get_exercise_name_by_id_sync(
     raise HTTPException(status_code=503, detail="Failed to fetch exercise name after retries")
 
 
-def get_exercise_name_by_id(
-    exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0
-) -> str:
+def get_exercise_name_by_id(exercise_id: int, max_retries: int = 3, retry_delay: float = 1.0) -> str:
     """Fetch exercise name synchronously (with event loop compatibility)."""
     try:
         loop = asyncio.get_running_loop()
@@ -231,24 +246,19 @@ def get_exercise_name_by_id(
             return future.result()
 
     try:
-        return asyncio.run(
-            get_exercise_name_by_id_async(exercise_id, max_retries, retry_delay)
-        )
+        return asyncio.run(get_exercise_name_by_id_async(exercise_id, max_retries, retry_delay))
     except Exception:
         return _get_exercise_name_by_id_sync(exercise_id, max_retries, retry_delay)
 
 
-def get_all_exercises_meta(
-    max_retries: int = 3, retry_delay: float = 1.0
-) -> list[dict[str, Any]]:
+def get_all_exercises_meta(max_retries: int = 3, retry_delay: float = 1.0) -> list[dict[str, Any]]:
     """Fetch all exercises metadata synchronously."""
     global _EX_META_CACHE, _EX_META_CACHE_TS
     now = time.time()
 
-    if _EX_META_CACHE is not None and _EX_META_CACHE_TS is not None:
-        if now - _EX_META_CACHE_TS < _EX_META_TTL_SECONDS:
-            logger.info("Using cached exercises meta")
-            return _EX_META_CACHE
+    if _EX_META_CACHE is not None and _EX_META_CACHE_TS is not None and now - _EX_META_CACHE_TS < _EX_META_TTL_SECONDS:
+        logger.info("Using cached exercises meta")
+        return _EX_META_CACHE
 
     base_url = _get_exercises_base_url()
     url = f"{base_url}/exercises/definitions/"
@@ -256,17 +266,38 @@ def get_all_exercises_meta(
 
     for attempt in range(max_retries):
         try:
+            collected: list[dict[str, Any]] = []
+            seen_ids: set[Any] = set()
+            offset = 0
             with httpx.Client(timeout=5.0) as client:
-                response = client.get(url)
-                response.raise_for_status()
-                data = response.json()
-                if isinstance(data, list):
-                    _EX_META_CACHE = data
-                    _EX_META_CACHE_TS = now
-                    return data
-                _EX_META_CACHE = []
-                _EX_META_CACHE_TS = now
-                return []
+                for _ in range(_EX_META_MAX_PAGES):
+                    response = client.get(
+                        url,
+                        params={
+                            "limit": _EX_META_PAGE_SIZE,
+                            "offset": offset,
+                            "include_instructions": "false",
+                        },
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    if not isinstance(data, list):
+                        break
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        ex_id = item.get("id")
+                        if ex_id is not None:
+                            if ex_id in seen_ids:
+                                continue
+                            seen_ids.add(ex_id)
+                        collected.append(item)
+                    if len(data) < _EX_META_PAGE_SIZE:
+                        break
+                    offset += len(data)
+            _EX_META_CACHE = collected
+            _EX_META_CACHE_TS = now
+            return collected
         except httpx.HTTPStatusError as e:
             logger.error("HTTP error %s for URL %s", e.response.status_code, url)
             if _EX_META_CACHE is not None:

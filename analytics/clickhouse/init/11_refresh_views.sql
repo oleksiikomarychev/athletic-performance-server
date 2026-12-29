@@ -40,6 +40,10 @@ SELECT
     root_exercise_id,
     target_muscles,
     synergist_muscles,
+    external_source,
+    external_id,
+    equipment_detail,
+    catalog_tier,
     toUInt64(now64(3)) AS _version
 FROM raw.exercise_list FINAL
 WHERE __op != 'd';

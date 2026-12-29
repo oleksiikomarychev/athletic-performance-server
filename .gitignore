@@ -48,6 +48,7 @@ google-cloud-sdk/
 workout_data.csv
 exercises.txt
 exercise_repo/
+services/exercises-service/data/exercise_media/
 *.code-workspace
 services/exercises-service/exercises_service/services/Refactoring*
 

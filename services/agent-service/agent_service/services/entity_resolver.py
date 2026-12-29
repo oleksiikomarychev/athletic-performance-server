@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -74,10 +75,7 @@ def parse_inline_references(text: str) -> list[InlineReference]:
     simple_name_pattern = re.compile(r"/(?P<name>[A-Za-z][A-Za-z0-9]*)")
 
     def _overlaps(start: int, end: int) -> bool:
-        for s, e in taken_spans:
-            if start < e and end > s:
-                return True
-        return False
+        return any(start < e and end > s for s, e in taken_spans)
 
     for m in simple_name_pattern.finditer(text):
         span = m.span()
@@ -159,51 +157,81 @@ class ResolvedReference:
 
 
 async def _fetch_exercise_definitions_by_names(exercise_names: list[str]) -> list[dict[str, Any]]:
-    """Fetch only specific exercises by names instead of all exercises"""
-    if not exercise_names:
+    """Fetch only specific exercises by names via individual search queries."""
+    unique_names: list[str] = []
+    seen_names: set[str] = set()
+    for raw in exercise_names:
+        cleaned = raw.strip() if isinstance(raw, str) else ""
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen_names:
+            continue
+        seen_names.add(low)
+        unique_names.append(cleaned)
+        if len(unique_names) >= 10:
+            break
+
+    if not unique_names:
         return []
-    
+
     base_url = settings.exercises_service_url
+    url = f"{base_url.rstrip('/')}/exercises/definitions/"
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-            # Build search query for multiple exercise names
-            search_queries = []
-            for name in exercise_names[:10]:  # Limit to 10 names to avoid too long URLs
-                search_queries.append(f"search={name}")
-            
-            # Make multiple requests if needed (batch by 10 names)
-            all_exercises = []
-            for i in range(0, len(search_queries), 10):
-                batch_queries = search_queries[i:i+10]
-                url = f"{base_url.rstrip('/')}/exercises/definitions?limit=50&{'&'.join(batch_queries)}"
-                resp = await client.get(url)
+
+            async def _fetch_one(name: str) -> list[dict[str, Any]]:
+                resp = await client.get(
+                    url,
+                    params={
+                        "search": name,
+                        "limit": 10,
+                        "include_instructions": "false",
+                    },
+                )
                 resp.raise_for_status()
-                data = resp.json()
-                if isinstance(data, list):
-                    all_exercises.extend(data)
-            
-            # Remove duplicates by ID
-            seen_ids = set()
-            unique_exercises = []
-            for exercise in all_exercises:
+                payload = resp.json()
+                return payload if isinstance(payload, list) else []
+
+            results = await asyncio.gather(
+                *[_fetch_one(name) for name in unique_names],
+                return_exceptions=True,
+            )
+
+        seen_ids: set[Any] = set()
+        unique_exercises: list[dict[str, Any]] = []
+        for name, res in zip(unique_names, results, strict=True):
+            if isinstance(res, Exception):
+                logger.warning("Failed to fetch exercise definitions for name", name=name, error=str(res))
+                continue
+            for exercise in res:
+                if not isinstance(exercise, dict):
+                    continue
                 ex_id = exercise.get("id")
-                if ex_id and ex_id not in seen_ids:
+                if ex_id is not None and ex_id not in seen_ids:
                     seen_ids.add(ex_id)
                     unique_exercises.append(exercise)
-            
-            return unique_exercises
+
+        return unique_exercises
     except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:  # pragma: no cover
         logger.warning("Failed to fetch exercise definitions by names", error=str(exc))
     return []
 
 
 async def _fetch_exercise_definitions_json() -> list[dict[str, Any]]:
-    """Legacy method - fetch all exercises (fallback)"""
+    """Fallback method - fetch core exercises catalog without heavy instructions."""
     base_url = settings.exercises_service_url
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             url = f"{base_url.rstrip('/')}/exercises/definitions/"
-            resp = await client.get(url)
+            resp = await client.get(
+                url,
+                params={
+                    "catalog_tier": "core",
+                    "limit": 500,
+                    "include_instructions": "false",
+                },
+            )
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, list):
@@ -247,14 +275,14 @@ async def resolve_inline_references_for_active_plan(
     if needs_ex_defs:
         # Extract unique exercise names from references
         exercise_names = list({r.name for r in refs if r.kind == "exercise_name" and r.name})
-        
+
         # Try optimized fetch first
         exercise_defs = await _fetch_exercise_definitions_by_names(exercise_names)
-        
+
         # Fallback to full fetch if no results found
         if not exercise_defs:
             exercise_defs = await _fetch_exercise_definitions_json()
-    
+
     name_to_def: dict[str, dict[str, Any]] = {}
     for item in exercise_defs:
         name = item.get("name")
@@ -347,8 +375,7 @@ async def build_resolved_inline_entities_snippet(
             lines.append(f"- {r.raw}: applied training plan id={rr.applied_plan_id}.")
         elif r.kind == "applied_plan" and rr.applied_plan_id is None:
             lines.append(
-                "- /applied_plan: refers to the ACTIVE applied plan for this user "
-                "(use applied_plan_id from context)."
+                "- /applied_plan: refers to the ACTIVE applied plan for this user (use applied_plan_id from context)."
             )
         elif r.kind == "exercise_name" and rr.exercise_name:
             if rr.exercise_definition_id is not None:

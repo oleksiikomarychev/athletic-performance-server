@@ -85,10 +85,117 @@ _PLANS_APPLY_TIMEOUT = float(os.getenv("PLANS_APPLY_TIMEOUT_SECONDS", str(max(_D
 _GET_RETRIES = int(os.getenv("PROXY_GET_RETRIES", "3"))
 _GET_RETRY_BASE_DELAY = float(os.getenv("PROXY_GET_RETRY_BASE_DELAY_SECONDS", "0.3"))
 
+_PROXY_HTTP_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=30,
+    keepalive_expiry=30.0,
+)
+_HOP_BY_HOP_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-encoding",
+    }
+)
+
+_proxy_http_client: httpx.AsyncClient | None = None
+_proxy_http_client_cls: Any | None = None
+_proxy_http_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _default_proxy_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=_DEFAULT_CONNECT_TIMEOUT,
+        read=_DEFAULT_PROXY_TIMEOUT,
+        write=_DEFAULT_PROXY_TIMEOUT,
+        pool=_DEFAULT_PROXY_TIMEOUT,
+    )
+
+
+def _create_proxy_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=_default_proxy_timeout(),
+        limits=_PROXY_HTTP_LIMITS,
+        follow_redirects=False,
+        http2=False,
+    )
+
+
+def _current_running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def get_proxy_http_client() -> httpx.AsyncClient:
+    """Return the shared pooled AsyncClient, lazily initializing if outside lifespan, closed, or on a new loop."""
+    global _proxy_http_client, _proxy_http_client_cls, _proxy_http_client_loop
+    current_loop = _current_running_loop()
+    factory_changed = _proxy_http_client_cls is not None and _proxy_http_client_cls is not httpx.AsyncClient
+    loop_changed = (
+        _proxy_http_client_loop is not None and current_loop is not None and _proxy_http_client_loop is not current_loop
+    )
+    if _proxy_http_client is None or getattr(_proxy_http_client, "is_closed", False) or factory_changed or loop_changed:
+        _proxy_http_client = _create_proxy_http_client()
+        _proxy_http_client_cls = httpx.AsyncClient
+        _proxy_http_client_loop = current_loop
+    return _proxy_http_client
+
+
+async def close_proxy_http_client() -> None:
+    """Close and clear the shared pooled AsyncClient if initialized."""
+    global _proxy_http_client, _proxy_http_client_cls, _proxy_http_client_loop
+    client = _proxy_http_client
+    client_loop = _proxy_http_client_loop
+    _proxy_http_client = None
+    _proxy_http_client_cls = None
+    _proxy_http_client_loop = None
+    current_loop = _current_running_loop()
+    if (
+        client is not None
+        and not getattr(client, "is_closed", False)
+        and (client_loop is None or client_loop is current_loop)
+    ):
+        await client.aclose()
+
+
+def _filter_proxy_response_headers(headers: Any, *, preserve_content_length: bool = False) -> dict[str, str]:
+    if hasattr(headers, "get_list"):
+        connection_values = headers.get_list("connection")
+    else:
+        conn = headers.get("connection") or headers.get("Connection")
+        connection_values = [conn] if conn else []
+    connection_tokens = {
+        token.strip().lower() for value in connection_values for token in str(value).split(",") if token.strip()
+    }
+    excluded = set(_HOP_BY_HOP_RESPONSE_HEADERS) | connection_tokens
+    if not preserve_content_length:
+        excluded.add("content-length")
+    return {k: v for k, v in headers.items() if k.lower() not in excluded}
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    get_proxy_http_client()
+    await aggregate_openapi()
+    try:
+        yield
+    finally:
+        await close_proxy_http_client()
+
+
 app = FastAPI(
     title="WorkoutApp Gateway",
     version="1.0",
     servers=[{"url": "/api/v1", "description": "Gateway API base path"}],
+    lifespan=lifespan,
 )
 app.router.redirect_slashes = False
 
@@ -162,29 +269,34 @@ def _forward_query_params(request: Request) -> list[tuple[str, str]]:
     return [(str(k), str(v)) for k, v in request.query_params.multi_items()]
 
 
-async def _proxy_request(request: Request, target_url: str, headers: dict[str, str]) -> Response:
-    """Proxy HTTP request to a backend service and return the response."""
-    timeout = httpx.Timeout(
-        connect=_DEFAULT_CONNECT_TIMEOUT,
-        read=_DEFAULT_PROXY_TIMEOUT,
-        write=_DEFAULT_PROXY_TIMEOUT,
-        pool=_DEFAULT_PROXY_TIMEOUT,
+async def _proxy_request(
+    request: Request,
+    target_url: str,
+    headers: dict[str, str],
+    timeout: httpx.Timeout | float | None = None,  # noqa: ASYNC109
+) -> Response:
+    """Proxy HTTP request to a backend service using the shared pooled AsyncClient."""
+    client = get_proxy_http_client()
+    body = await request.body()
+    request_kwargs: dict[str, Any] = {
+        "method": request.method,
+        "url": target_url,
+        "headers": headers,
+        "content": body if body else None,
+        "params": _forward_query_params(request),
+    }
+    if timeout is not None:
+        request_kwargs["timeout"] = timeout
+    response = await client.request(**request_kwargs)
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        headers=_filter_proxy_response_headers(
+            response.headers,
+            preserve_content_length=request.method.upper() == "HEAD",
+        ),
+        media_type=response.headers.get("content-type"),
     )
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        body = await request.body()
-        response = await client.request(
-            method=request.method,
-            url=target_url,
-            headers=headers,
-            content=body if body else None,
-            params=_forward_query_params(request),
-        )
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            headers=dict(response.headers),
-            media_type=response.headers.get("content-type"),
-        )
 
 
 def _forward_messenger_headers(request: Request) -> dict[str, str]:
@@ -321,8 +433,12 @@ def _is_public_route(method: str, path: str) -> bool:
         if path.startswith("/api/v1/avatars/") and path.endswith(".png"):
             return True
 
-        if path.startswith("/api/v1/exercises/definitions/") and (path.endswith(("/media/image", "/media/gif"))):
-            return True
+        if path.startswith("/api/v1/exercises/definitions/") and path.endswith(("/media/image", "/media/gif")):
+            prefix = "/api/v1/exercises/definitions/"
+            suffix = "/media/image" if path.endswith("/media/image") else "/media/gif"
+            segment = path[len(prefix) : -len(suffix)]
+            if segment.isdigit():
+                return True
     return False
 
 
@@ -750,7 +866,6 @@ def merge_openapi_schemas(specs: list[dict], services: dict) -> dict:
     return merged
 
 
-@app.on_event("startup")
 async def aggregate_openapi():
     fetch_on_start = os.getenv("FETCH_OPENAPI_ON_STARTUP", "false").strip().lower() in {
         "1",
@@ -959,9 +1074,9 @@ async def purge_user_all_services(user_id: str, x_internal_secret: str = Header(
 
 
 app.include_router(rpe_router)
-app.include_router(exercises_core_router)
 app.include_router(exercises_definitions_router)
 app.include_router(exercises_instances_router)
+app.include_router(exercises_core_router)
 app.include_router(user_max_router)
 app.include_router(workouts_router)
 app.include_router(workout_metrics_router)

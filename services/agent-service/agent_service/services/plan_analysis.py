@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote
 
@@ -65,13 +66,61 @@ async def fetch_plan_workouts_with_details(applied_plan_id: int, user_id: str) -
         return resp.json()
 
 
-async def fetch_exercise_definitions_map() -> dict[int, dict[str, Any]]:
-    url = f"{settings.exercises_service_url}/exercises/definitions/"
+_EXERCISE_IDS_BATCH_SIZE = 200
+_EXERCISE_LIST_PAGE_SIZE = 500
+_EXERCISE_LIST_MAX_PAGES = 20
+
+
+async def fetch_exercise_definitions_map(
+    exercise_ids: Iterable[int] | None = None,
+) -> dict[int, dict[str, Any]]:
+    url = f"{settings.exercises_service_url.rstrip('/')}/exercises/definitions/"
+    result: dict[int, dict[str, Any]] = {}
+
+    if exercise_ids is not None:
+        unique_ids = sorted({int(eid) for eid in exercise_ids if eid is not None})
+        if not unique_ids:
+            return {}
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            for start in range(0, len(unique_ids), _EXERCISE_IDS_BATCH_SIZE):
+                batch = unique_ids[start : start + _EXERCISE_IDS_BATCH_SIZE]
+                resp = await client.get(
+                    url,
+                    params={
+                        "ids": ",".join(str(eid) for eid in batch),
+                        "include_instructions": "false",
+                    },
+                )
+                resp.raise_for_status()
+                items = resp.json()
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and "id" in item:
+                            result[item["id"]] = item
+        return result
+
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        items = resp.json()
-        return {item["id"]: item for item in items}
+        offset = 0
+        for _ in range(_EXERCISE_LIST_MAX_PAGES):
+            resp = await client.get(
+                url,
+                params={
+                    "limit": _EXERCISE_LIST_PAGE_SIZE,
+                    "offset": offset,
+                    "include_instructions": "false",
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json()
+            if not isinstance(items, list):
+                break
+            for item in items:
+                if isinstance(item, dict) and "id" in item:
+                    result[item["id"]] = item
+            if len(items) < _EXERCISE_LIST_PAGE_SIZE:
+                break
+            offset += len(items)
+    return result
 
 
 async def fetch_plan_analytics(applied_plan_id: int, user_id: str) -> dict[str, Any]:
@@ -219,8 +268,6 @@ async def generate_plan_analysis(
         raise ValueError("Either applied_plan_id or calendar_plan_id must be provided")
 
     try:
-        exercise_defs = await fetch_exercise_definitions_map()
-
         plan_name = "Unknown Plan"
         workouts = []
         history_context = "No execution history (Template View)"
@@ -319,21 +366,19 @@ async def generate_plan_analysis(
             )
             analytics_context = "N/A (Template)"
 
+        used_exercise_ids = {eid for w in workouts for eid in w.get("exercise_ids", [])}
+        exercise_defs = await fetch_exercise_definitions_map(used_exercise_ids)
+
     except Exception as exc:
         logger.error("plan_analysis_data_fetch_failed", error=str(exc))
         raise RuntimeError(f"Failed to fetch plan data: {exc}")
-
-    used_exercise_ids = set()
-    for w in workouts:
-        for eid in w.get("exercise_ids", []):
-            used_exercise_ids.add(eid)
 
     exercises_info = []
     for eid in used_exercise_ids:
         edef = exercise_defs.get(eid)
         if edef:
             name = edef.get("name", "Unknown")
-            muscle = edef.get("target_muscle_group", "General")
+            muscle = edef.get("muscle_group") or edef.get("target_muscle_group") or "General"
             exercises_info.append(f"{name} ({muscle})")
 
     exercises_info.sort()
